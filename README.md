@@ -1,6 +1,6 @@
 <h1>
 <p align="center">
-   <img src="https://raw.githubusercontent.com/Beskar-Libraries/Beskar.Audit/master/Resources/banner.png" alt="Logo" width="256" />
+   <img src="https://github.com/Beskar-Libraries/Beskar.Audit/blob/master/Resources/banner.png" alt="Logo" width="256" />
    <br />
    Beskar.Audit
 </p>
