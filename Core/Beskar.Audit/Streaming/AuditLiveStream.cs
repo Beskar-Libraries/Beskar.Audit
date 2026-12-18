@@ -59,6 +59,11 @@ public sealed class AuditLiveStream(int defaultSubscriberCapacity = 256)
          return ValueTask.CompletedTask;
       }
 
+      for (var i = 0; i < records.Count; i++)
+      {
+         ArgumentNullException.ThrowIfNull(records[i]);
+      }
+
       foreach (var subscription in _subscribers.Values)
       {
          for (var i = 0; i < records.Count; i++)
@@ -103,6 +108,12 @@ public sealed class AuditLiveStream(int defaultSubscriberCapacity = 256)
 
       var subscriberId = Interlocked.Increment(ref _nextSubscriberId);
       _subscribers[subscriberId] = new AuditLiveSubscription(channel, scopeFilter, minSeverity);
+
+      if (Volatile.Read(ref _disposed) != 0)
+      {
+         RemoveSubscriber(subscriberId);
+         return EmptyAsync();
+      }
 
       var registration = ct.CanBeCanceled
          ? ct.Register(
@@ -157,7 +168,7 @@ public sealed class AuditLiveStream(int defaultSubscriberCapacity = 256)
       }
       finally
       {
-         await registration.DisposeAsync();
+         await registration.DisposeAsync().ConfigureAwait(false);
          RemoveSubscriber(subscriberId);
       }
    }

@@ -19,9 +19,14 @@ internal sealed class AuditLiveSubscription(
          return false;
       }
 
-      if (scopeFilter is { IsGlobal: false })
+      if (scopeFilter.HasValue)
       {
          var filter = scopeFilter.Value;
+
+         if (filter.IsGlobal)
+         {
+            return record.ScopeKey.IsGlobal;
+         }
 
          if (!string.Equals(record.ScopeId, filter.ScopeId, StringComparison.Ordinal))
          {

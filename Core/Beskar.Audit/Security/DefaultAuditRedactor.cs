@@ -22,8 +22,9 @@ public sealed class DefaultAuditRedactor : IAuditRedactor, IDisposable
 
    private readonly byte[]? _hmacKey;
    private readonly bool _isSharedInstance;
+   private readonly Lock _keyLock = new();
 
-   private int _disposed;
+   private bool _disposed;
 
    /// <summary>Creates a redactor with unkeyed SHA-256 hashing.</summary>
    public DefaultAuditRedactor()
@@ -115,8 +116,6 @@ public sealed class DefaultAuditRedactor : IAuditRedactor, IDisposable
          return null;
       }
 
-      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
       var byteCount = Encoding.UTF8.GetByteCount(value);
 
       Span<byte> stackBuffer = stackalloc byte[StackByteThreshold];
@@ -134,10 +133,15 @@ public sealed class DefaultAuditRedactor : IAuditRedactor, IDisposable
 
          if (_hmacKey is not null)
          {
-            HMACSHA256.HashData(_hmacKey, payload, digest);
+            using (_keyLock.EnterScope())
+            {
+               ObjectDisposedException.ThrowIf(_disposed, this);
+               HMACSHA256.HashData(_hmacKey, payload, digest);
+            }
          }
          else
          {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
             SHA256.HashData(payload, digest);
          }
 
@@ -157,21 +161,26 @@ public sealed class DefaultAuditRedactor : IAuditRedactor, IDisposable
          return;
       }
 
-      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      using (_keyLock.EnterScope())
       {
-         return;
-      }
+         if (_disposed)
+         {
+            return;
+         }
 
-      if (_hmacKey is not null)
-      {
-         CryptographicOperations.ZeroMemory(_hmacKey);
+         _disposed = true;
+
+         if (_hmacKey is not null)
+         {
+            CryptographicOperations.ZeroMemory(_hmacKey);
+         }
       }
    }
 
    private static string RedactEmail(string email, string mask)
    {
       var span = email.AsSpan();
-      var atIndex = span.IndexOf('@');
+      var atIndex = span.LastIndexOf('@');
 
       if (atIndex <= 0 || atIndex == span.Length - 1)
       {

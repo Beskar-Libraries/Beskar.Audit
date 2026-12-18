@@ -56,10 +56,21 @@ public static class AuditAmbientContext
          Language = overrides.Language ?? previous.Language
       };
 
-      CurrentNode.Value = new AuditAmbientScopeNode(merged, parent);
-      return new AuditAmbientScopeGuard(parent);
+      var node = new AuditAmbientScopeNode(merged, parent);
+      CurrentNode.Value = node;
+
+      return new AuditAmbientScopeGuard(node);
    }
 
-   internal static void Restore(AuditAmbientScopeNode? previous)
-      => CurrentNode.Value = previous;
+   internal static void UnwindDisposedScopes()
+   {
+      var current = CurrentNode.Value;
+
+      while (current is not null && current.IsDisposed)
+      {
+         current = current.Parent;
+      }
+
+      CurrentNode.Value = current;
+   }
 }

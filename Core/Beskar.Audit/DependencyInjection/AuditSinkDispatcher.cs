@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using Beskar.Audit.Contracts.Interfaces;
 using Beskar.Audit.Contracts.Models;
 
@@ -9,28 +10,79 @@ internal sealed class AuditSinkDispatcher(IAuditSink[] sinks) : IAuditSink, IAud
 
    public async ValueTask WriteAsync(AuditRecord record, CancellationToken ct = default)
    {
+      List<Exception>? errors = null;
+
       for (var i = 0; i < _sinks.Length; i++)
       {
-         await _sinks[i].WriteAsync(record, ct).ConfigureAwait(false);
+         try
+         {
+            await _sinks[i].WriteAsync(record, ct).ConfigureAwait(false);
+         }
+         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+         {
+            errors ??= [];
+            errors.Add(ex);
+         }
       }
+
+      ThrowIfErrors(errors);
    }
 
    public async ValueTask WriteBatchAsync(IReadOnlyList<AuditRecord> records, CancellationToken ct = default)
    {
+      List<Exception>? errors = null;
+
       for (var i = 0; i < _sinks.Length; i++)
       {
-         await _sinks[i].WriteBatchAsync(records, ct).ConfigureAwait(false);
+         try
+         {
+            await _sinks[i].WriteBatchAsync(records, ct).ConfigureAwait(false);
+         }
+         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+         {
+            errors ??= [];
+            errors.Add(ex);
+         }
       }
+
+      ThrowIfErrors(errors);
    }
 
    public async ValueTask FlushAsync(CancellationToken ct = default)
    {
+      List<Exception>? errors = null;
+
       for (var i = 0; i < _sinks.Length; i++)
       {
          if (_sinks[i] is IAuditFlushableSink flushable)
          {
-            await flushable.FlushAsync(ct).ConfigureAwait(false);
+            try
+            {
+               await flushable.FlushAsync(ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+               errors ??= [];
+               errors.Add(ex);
+            }
          }
       }
+
+      ThrowIfErrors(errors);
+   }
+
+   private static void ThrowIfErrors(List<Exception>? errors)
+   {
+      if (errors is null || errors.Count == 0)
+      {
+         return;
+      }
+
+      if (errors.Count == 1)
+      {
+         ExceptionDispatchInfo.Throw(errors[0]);
+      }
+
+      throw new AggregateException(errors);
    }
 }

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using Beskar.Audit.Context;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Interfaces;
@@ -17,6 +18,8 @@ namespace Beskar.Audit.Recording;
 /// </summary>
 public sealed class AuditRecorder : IAuditRecorder
 {
+   private const int HashStripeCount = 32;
+
    private static readonly ReadOnlyMemory<byte> EmptyJsonObjectUtf8 = "{}"u8.ToArray();
 
    private static readonly DisposableObjectPool<AuditJsonBufferState> JsonBufferPool = new(
@@ -35,7 +38,7 @@ public sealed class AuditRecorder : IAuditRecorder
    private readonly IAuditHasher _hasher;
    private readonly IAuditHashStateStore _hashStore;
    private readonly AuditMetrics _metrics;
-   private readonly Lock _hashLock = new();
+   private readonly SemaphoreSlim[] _hashGates;
 
    /// <summary>Creates a new <see cref="AuditRecorder"/> backed by <paramref name="sink"/>.</summary>
    public AuditRecorder(
@@ -56,6 +59,7 @@ public sealed class AuditRecorder : IAuditRecorder
       _hasher = hasher ?? Sha256AuditHasher.Instance;
       _hashStore = hashStateStore ?? new InMemoryAuditHashStateStore();
       _metrics = metrics ?? AuditMetrics.Shared;
+      _hashGates = CreateHashGates();
    }
 
    /// <inheritdoc />
@@ -66,7 +70,7 @@ public sealed class AuditRecorder : IAuditRecorder
       CancellationToken ct = default)
       where TEvent : IAuditEvent<TEvent>
    {
-      var startTimestamp = Stopwatch.GetTimestamp();
+      var startTimestamp = _options.TimeProvider.GetTimestamp();
       var context = ResolveContext(out var activeOperation);
       var metadata = auditEvent.ExtractMetadata();
       var payloadUtf8 = SerializePayloadUtf8(in auditEvent, _redactor, _protector);
@@ -110,7 +114,7 @@ public sealed class AuditRecorder : IAuditRecorder
       CancellationToken ct = default)
       where TDiff : IAuditDiffable<TDiff>
    {
-      var startTimestamp = Stopwatch.GetTimestamp();
+      var startTimestamp = _options.TimeProvider.GetTimestamp();
       var effectiveSubject = subjectId ?? targetId ?? actorId;
       var changedCount = 0;
       ReadOnlyMemory<byte> payloadUtf8;
@@ -140,7 +144,8 @@ public sealed class AuditRecorder : IAuditRecorder
       var context = ResolveContext(out var activeOperation);
       var extraUtf8 = SerializeExtraFieldsUtf8(extraFields);
       var effectiveScopeType = scopeType ?? TDiff.DefaultScopeType ?? TDiff.DiffCategory;
-      var effectiveMessage = message ?? $"{TDiff.DiffEventCode} ({changedCount} field(s) changed)";
+      var effectiveMessage = message
+         ?? string.Create(CultureInfo.InvariantCulture, $"{TDiff.DiffEventCode} ({changedCount} field(s) changed)");
 
       var record = CreateRecord(
          eventCode: TDiff.DiffEventCode,
@@ -176,7 +181,7 @@ public sealed class AuditRecorder : IAuditRecorder
    {
       ArgumentException.ThrowIfNullOrWhiteSpace(eventCode);
 
-      var startTimestamp = Stopwatch.GetTimestamp();
+      var startTimestamp = _options.TimeProvider.GetTimestamp();
       var context = ResolveContext(out var activeOperation);
       var resolvedCategory = !string.IsNullOrWhiteSpace(category)
          ? category
@@ -243,8 +248,8 @@ public sealed class AuditRecorder : IAuditRecorder
 
       if (activeOperation is not null)
       {
-         context.OperationId ??= activeOperation.OperationId;
-         context.CorrelationId ??= ambient.CorrelationId ?? activeOperation.OperationId.Value.ToString("N");
+         context.OperationId ??= ambient.OperationId ?? activeOperation.OperationId;
+         context.CorrelationId ??= ambient.CorrelationId ?? activeOperation.OperationId.Value.ToString("N", CultureInfo.InvariantCulture);
          context.ActorId ??= ambient.ActorId ?? activeOperation.ActorId;
       }
       else
@@ -284,7 +289,7 @@ public sealed class AuditRecorder : IAuditRecorder
       var nowUtc = _options.TimeProvider.GetUtcNow();
       var recordId = AuditRecordId.NewId(nowUtc);
 
-      var draft = new AuditRecord
+      return new AuditRecord
       {
          Id = recordId,
          OccurredAtUtc = nowUtc,
@@ -306,41 +311,27 @@ public sealed class AuditRecorder : IAuditRecorder
          ClientIp = context.ClientIp,
          UserAgent = context.UserAgent
       };
-
-      if (_options.HashChainMode != AuditHashChainMode.InRecorder)
-      {
-         return draft;
-      }
-
-      var scopeKey = draft.ScopeKey;
-
-      using (_hashLock.EnterScope())
-      {
-         var head = _hashStore.GetHead(scopeKey);
-         var nextSequence = head.HasValue ? head.Value.LastSequence.Next() : AuditSequenceNumber.First;
-         var previousHash = head.HasValue ? head.Value.LastHash : AuditHash.Genesis;
-
-         var hash = _hasher.ComputeRecordHash(draft, nextSequence, previousHash);
-         _hashStore.SetHead(scopeKey, new AuditChainHead(nextSequence, hash));
-
-         return draft.WithChainStamp(nextSequence, previousHash, hash);
-      }
    }
 
    private ValueTask<AuditRecord> WriteAndTrackAsync(
-      AuditRecord record,
+      AuditRecord draft,
       long startTimestamp,
       CancellationToken ct)
    {
+      if (_options.HashChainMode == AuditHashChainMode.InRecorder)
+      {
+         return WriteChainedAndTrackAsync(draft, startTimestamp, ct);
+      }
+
       var activity = _options.EnableTracing
-         ? AuditActivitySource.StartRecordActivity(record.EventCode, record.Severity, record.ScopeType, record.ScopeId)
+         ? AuditActivitySource.StartRecordActivity(draft.EventCode, draft.Severity, draft.ScopeType, draft.ScopeId)
          : null;
 
       ValueTask writeTask;
 
       try
       {
-         writeTask = _sink.WriteAsync(record, ct);
+         writeTask = _sink.WriteAsync(draft, ct);
       }
       catch
       {
@@ -351,24 +342,26 @@ public sealed class AuditRecorder : IAuditRecorder
 
       if (writeTask.IsCompletedSuccessfully)
       {
-         _metrics.RecordEvent(record.EventCode, record.Severity, Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+         writeTask.GetAwaiter().GetResult();
+         _metrics.RecordEvent(draft.EventCode, draft.Severity, _options.TimeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
          activity?.Dispose();
-         return ValueTask.FromResult(record);
+         return ValueTask.FromResult(draft);
       }
 
-      return AwaitWriteAsync(writeTask, record, startTimestamp, _metrics, activity);
+      return AwaitWriteAsync(writeTask, draft, startTimestamp, _options.TimeProvider, _metrics, activity);
 
       static async ValueTask<AuditRecord> AwaitWriteAsync(
          ValueTask pending,
          AuditRecord rec,
          long ts,
+         TimeProvider timeProvider,
          AuditMetrics metrics,
          Activity? act)
       {
          try
          {
             await pending.ConfigureAwait(false);
-            metrics.RecordEvent(rec.EventCode, rec.Severity, Stopwatch.GetElapsedTime(ts).TotalMilliseconds);
+            metrics.RecordEvent(rec.EventCode, rec.Severity, timeProvider.GetElapsedTime(ts).TotalMilliseconds);
             return rec;
          }
          catch
@@ -383,6 +376,139 @@ public sealed class AuditRecorder : IAuditRecorder
       }
    }
 
+   private ValueTask<AuditRecord> WriteChainedAndTrackAsync(
+      AuditRecord draft,
+      long startTimestamp,
+      CancellationToken ct)
+   {
+      var scopeKey = draft.ScopeKey;
+      var gate = _hashGates[(int)(scopeKey.ComputeShardHash() & (HashStripeCount - 1))];
+
+      if (ct.IsCancellationRequested || !gate.Wait(0))
+      {
+         return WriteChainedContendedAsync(gate, scopeKey, draft, startTimestamp, ct);
+      }
+
+      Activity? activity = null;
+
+      try
+      {
+         var stamped = StampRecord(draft, scopeKey);
+
+         activity = _options.EnableTracing
+            ? AuditActivitySource.StartRecordActivity(stamped.EventCode, stamped.Severity, stamped.ScopeType, stamped.ScopeId)
+            : null;
+
+         var writeTask = _sink.WriteAsync(stamped, ct);
+
+         if (writeTask.IsCompletedSuccessfully)
+         {
+            writeTask.GetAwaiter().GetResult();
+            _hashStore.SetHead(scopeKey, new AuditChainHead(stamped.ScopeSequence, stamped.Hash));
+            _metrics.RecordEvent(stamped.EventCode, stamped.Severity, _options.TimeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
+            activity?.Dispose();
+            gate.Release();
+            return ValueTask.FromResult(stamped);
+         }
+
+         return AwaitChainedWriteAsync(writeTask, gate, scopeKey, stamped, startTimestamp, _hashStore, _options.TimeProvider, _metrics, activity);
+      }
+      catch
+      {
+         _metrics.RecordSinkError("root");
+         activity?.Dispose();
+         gate.Release();
+         throw;
+      }
+
+      static async ValueTask<AuditRecord> AwaitChainedWriteAsync(
+         ValueTask pending,
+         SemaphoreSlim heldGate,
+         AuditScopeKey key,
+         AuditRecord stampedRecord,
+         long ts,
+         IAuditHashStateStore hashStore,
+         TimeProvider timeProvider,
+         AuditMetrics metrics,
+         Activity? act)
+      {
+         try
+         {
+            await pending.ConfigureAwait(false);
+            hashStore.SetHead(key, new AuditChainHead(stampedRecord.ScopeSequence, stampedRecord.Hash));
+            metrics.RecordEvent(stampedRecord.EventCode, stampedRecord.Severity, timeProvider.GetElapsedTime(ts).TotalMilliseconds);
+            return stampedRecord;
+         }
+         catch
+         {
+            metrics.RecordSinkError("root");
+            throw;
+         }
+         finally
+         {
+            act?.Dispose();
+            heldGate.Release();
+         }
+      }
+   }
+
+   private async ValueTask<AuditRecord> WriteChainedContendedAsync(
+      SemaphoreSlim gate,
+      AuditScopeKey scopeKey,
+      AuditRecord draft,
+      long startTimestamp,
+      CancellationToken ct)
+   {
+      await gate.WaitAsync(ct).ConfigureAwait(false);
+      Activity? activity = null;
+
+      try
+      {
+         var stamped = StampRecord(draft, scopeKey);
+
+         activity = _options.EnableTracing
+            ? AuditActivitySource.StartRecordActivity(stamped.EventCode, stamped.Severity, stamped.ScopeType, stamped.ScopeId)
+            : null;
+
+         await _sink.WriteAsync(stamped, ct).ConfigureAwait(false);
+         _hashStore.SetHead(scopeKey, new AuditChainHead(stamped.ScopeSequence, stamped.Hash));
+         _metrics.RecordEvent(stamped.EventCode, stamped.Severity, _options.TimeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
+         return stamped;
+      }
+      catch
+      {
+         _metrics.RecordSinkError("root");
+         throw;
+      }
+      finally
+      {
+         activity?.Dispose();
+         gate.Release();
+      }
+   }
+
+   private AuditRecord StampRecord(AuditRecord draft, AuditScopeKey scopeKey)
+   {
+      var head = _hashStore.GetHead(scopeKey);
+      var nextSequence = head.HasValue ? head.Value.LastSequence.Next() : AuditSequenceNumber.First;
+      var previousHash = head.HasValue ? head.Value.LastHash : AuditHash.Genesis;
+
+      var hash = _hasher.ComputeRecordHash(draft, nextSequence, previousHash);
+      return draft.WithChainStamp(nextSequence, previousHash, hash);
+   }
+
+   private static SemaphoreSlim[] CreateHashGates()
+   {
+      var gates = new SemaphoreSlim[HashStripeCount];
+
+      for (var i = 0; i < gates.Length; i++)
+      {
+         gates[i] = new SemaphoreSlim(1, 1);
+      }
+
+      return gates;
+   }
+
    private ValueTask<AuditRecord?> WriteAndTrackNullableAsync(
       AuditRecord record,
       long startTimestamp,
@@ -392,7 +518,7 @@ public sealed class AuditRecorder : IAuditRecorder
 
       if (pending.IsCompletedSuccessfully)
       {
-         return ValueTask.FromResult<AuditRecord?>(pending.Result);
+         return ValueTask.FromResult<AuditRecord?>(pending.GetAwaiter().GetResult());
       }
 
       return AwaitNullableAsync(pending);

@@ -124,7 +124,7 @@ public sealed class AuditAnomalyEngine : IAuditSink, IDisposable
             {
                await _handlers[h].HandleAsync(alert, ct).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
                _onHandlerError?.Invoke(ex);
             }
@@ -138,7 +138,7 @@ public sealed class AuditAnomalyEngine : IAuditSink, IDisposable
             {
                await _anomalyOutputSink.WriteAsync(anomalyRecord, ct).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
                _onHandlerError?.Invoke(ex);
             }
@@ -190,8 +190,8 @@ public sealed class AuditAnomalyEngine : IAuditSink, IDisposable
          EventVersion = 1,
          Category = "security",
          Severity = alert.Severity,
-         ScopeType = alert.Scope.ScopeType ?? "security",
-         ScopeId = alert.Scope.ScopeId ?? AuditScopeKey.GlobalCanonicalValue,
+         ScopeType = "security_anomaly",
+         ScopeId = alert.Scope.ToString(),
          ActorId = alert.ActorId,
          TargetId = alert.TriggeringRecord.TargetId,
          Message = alert.Summary,

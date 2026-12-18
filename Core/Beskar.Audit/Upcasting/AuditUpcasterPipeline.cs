@@ -9,10 +9,20 @@ public sealed class AuditUpcasterPipeline : IAuditUpcasterPipeline
 {
    private const int MaxUpcastSteps = 64;
 
+   private readonly Lock _gate = new();
    private readonly Dictionary<(string EventCode, int FromVersion), IAuditEventUpcaster> _steps = [];
 
    /// <summary>Gets the number of registered schema upcaster steps.</summary>
-   public int Count => _steps.Count;
+   public int Count
+   {
+      get
+      {
+         using (_gate.EnterScope())
+         {
+            return _steps.Count;
+         }
+      }
+   }
 
    /// <summary>Registers an <see cref="IAuditEventUpcaster"/> step in the pipeline.</summary>
    public AuditUpcasterPipeline Register(IAuditEventUpcaster upcaster)
@@ -25,7 +35,11 @@ public sealed class AuditUpcasterPipeline : IAuditUpcasterPipeline
          throw new ArgumentException("ToVersion must be strictly greater than FromVersion.", nameof(upcaster));
       }
 
-      _steps[(upcaster.EventCode, upcaster.FromVersion)] = upcaster;
+      using (_gate.EnterScope())
+      {
+         _steps[(upcaster.EventCode, upcaster.FromVersion)] = upcaster;
+      }
+
       return this;
    }
 
@@ -44,7 +58,7 @@ public sealed class AuditUpcasterPipeline : IAuditUpcasterPipeline
       int targetVersion,
       ReadOnlyMemory<byte> utf8Json)
    {
-      if (_steps.Count == 0 || currentVersion >= targetVersion)
+      if (currentVersion >= targetVersion)
       {
          return utf8Json;
       }
@@ -55,7 +69,17 @@ public sealed class AuditUpcasterPipeline : IAuditUpcasterPipeline
 
       while (version < targetVersion && hops++ < MaxUpcastSteps)
       {
-         if (!_steps.TryGetValue((eventCode, version), out var step))
+         IAuditEventUpcaster? step;
+
+         using (_gate.EnterScope())
+         {
+            if (!_steps.TryGetValue((eventCode, version), out step))
+            {
+               break;
+            }
+         }
+
+         if (step.ToVersion > targetVersion)
          {
             break;
          }

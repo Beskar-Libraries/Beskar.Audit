@@ -168,16 +168,9 @@ public static class AuditExporter
             ?? record.Message
             ?? record.EventCode;
 
-         var line =
-            $"CEF:0|{escapedVendor}|{escapedProduct}|{escapedVersion}|{EscapeCefHeader(record.EventCode)}|{EscapeCefHeader(displayMessage)}|{cefSeverity}|"
-            + $"rt={record.OccurredAtUtc.ToUnixTimeMilliseconds()} "
-            + $"externalId={record.Id.Value:D} "
-            + $"cat={EscapeCefExtension(record.Category)} "
-            + $"suser={EscapeCefExtension(record.ActorId)} "
-            + $"duser={EscapeCefExtension(record.TargetId)} "
-            + $"src={EscapeCefExtension(record.ClientIp)} "
-            + $"cs1Label=Scope cs1={EscapeCefExtension(record.ScopeKey.ToString())} "
-            + $"cs2Label=Payload cs2={EscapeCefExtension(record.PayloadJson)}";
+         var line = string.Create(
+            CultureInfo.InvariantCulture,
+            $"CEF:0|{escapedVendor}|{escapedProduct}|{escapedVersion}|{EscapeCefHeader(record.EventCode)}|{EscapeCefHeader(displayMessage)}|{cefSeverity}|rt={record.OccurredAtUtc.ToUnixTimeMilliseconds()} externalId={record.Id.Value:D} cat={EscapeCefExtension(record.Category)} suser={EscapeCefExtension(record.ActorId)} duser={EscapeCefExtension(record.TargetId)} src={EscapeCefExtension(record.ClientIp)} cs1Label=Scope cs1={EscapeCefExtension(record.ScopeKey.ToString())} cs2Label=Payload cs2={EscapeCefExtension(record.PayloadJson)}");
 
          await writer.WriteLineAsync(line).ConfigureAwait(false);
       }
@@ -193,7 +186,7 @@ public static class AuditExporter
       }
 
       var span = value.AsSpan();
-      var needsFormulaPrefix = neutralizeFormula && span[0] is '=' or '+' or '-' or '@' or '\t' or '\r';
+      var needsFormulaPrefix = neutralizeFormula && RequiresCsvFormulaNeutralization(span);
       var needsQuotes = needsFormulaPrefix
          || span.IndexOfAny(CsvQuoteChars) >= 0;
 
@@ -231,6 +224,17 @@ public static class AuditExporter
       {
          writer.Dispose();
       }
+   }
+
+   private static bool RequiresCsvFormulaNeutralization(ReadOnlySpan<char> span)
+   {
+      if (span[0] is '=' or '+' or '-' or '@' or '|' or '\t' or '\r' or '\n')
+      {
+         return true;
+      }
+
+      var trimmed = span.TrimStart();
+      return !trimmed.IsEmpty && trimmed[0] is '=' or '+' or '-' or '@' or '|';
    }
 
    private static string EscapeCefHeader(string? value)

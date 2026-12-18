@@ -39,6 +39,7 @@ public sealed class Sha256AuditHasher : IAuditHasher
 
          sequence.Value.WriteBigEndian(ref buffer);
          record.OccurredAtUtc.UtcTicks.WriteBigEndian(ref buffer);
+         WriteGuidBytes(ref buffer, record.Id.Value);
 
          WriteLengthPrefixedUtf8(ref buffer, record.EventCode);
          record.EventVersion.WriteBigEndian(ref buffer);
@@ -51,8 +52,14 @@ public sealed class Sha256AuditHasher : IAuditHasher
          WriteLengthPrefixedUtf8(ref buffer, record.ActorId);
          WriteLengthPrefixedUtf8(ref buffer, record.TargetId);
          WriteLengthPrefixedUtf8(ref buffer, record.SubjectId);
+         WriteLengthPrefixedUtf8(ref buffer, record.Message);
          WriteLengthPrefixedBytes(ref buffer, record.PayloadUtf8.Span);
          WriteLengthPrefixedBytes(ref buffer, record.ExtraUtf8.Span);
+         WriteLengthPrefixedUtf8(ref buffer, record.TraceId);
+         WriteLengthPrefixedUtf8(ref buffer, record.CorrelationId);
+         WriteOptionalGuidBytes(ref buffer, record.OperationId?.Value);
+         WriteLengthPrefixedUtf8(ref buffer, record.ClientIp);
+         WriteLengthPrefixedUtf8(ref buffer, record.UserAgent);
 
          Span<byte> digest = stackalloc byte[AuditHash.ByteLength];
          SHA256.HashData(buffer.WrittenSpan, digest);
@@ -70,7 +77,7 @@ public sealed class Sha256AuditHasher : IAuditHasher
    {
       ArgumentNullException.ThrowIfNull(record);
 
-      if (record.Hash.IsEmpty)
+      if (record.Hash.IsEmpty || record.ScopeSequence.Value < 1 || record.PreviousHash.IsEmpty)
       {
          return false;
       }
@@ -129,6 +136,24 @@ public sealed class Sha256AuditHasher : IAuditHasher
          var destination = buffer.AcquireSpan(byteCount);
          Encoding.UTF8.GetBytes(value.AsSpan(), destination);
       }
+   }
+
+   private static void WriteGuidBytes(ref BufferWriter<byte> buffer, Guid value)
+   {
+      var destination = buffer.AcquireSpan(16);
+      value.TryWriteBytes(destination, bigEndian: true, out _);
+   }
+
+   private static void WriteOptionalGuidBytes(ref BufferWriter<byte> buffer, Guid? value)
+   {
+      if (!value.HasValue)
+      {
+         buffer.Add(0);
+         return;
+      }
+
+      buffer.Add(1);
+      WriteGuidBytes(ref buffer, value.Value);
    }
 
    private static void WriteLengthPrefixedBytes(ref BufferWriter<byte> buffer, ReadOnlySpan<byte> data)

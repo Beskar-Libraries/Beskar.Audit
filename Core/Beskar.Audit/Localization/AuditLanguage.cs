@@ -10,6 +10,7 @@ namespace Beskar.Audit.Localization;
 public static class AuditLanguage
 {
    private const int StackCharThreshold = 64;
+   private const int MaxAcceptLanguageEntries = 64;
 
    /// <summary>Normalizes a BCP-47 language tag (for example, <c>"de_AT"</c> to <c>"de-at"</c>).</summary>
    public static string Normalize(string? language)
@@ -169,7 +170,7 @@ public static class AuditLanguage
       var entries = new List<(string Tag, double Quality, int Index)>();
       var index = 0;
 
-      while (!remaining.IsEmpty)
+      while (!remaining.IsEmpty && entries.Count < MaxAcceptLanguageEntries)
       {
          var commaIndex = remaining.IndexOf(',');
          ReadOnlySpan<char> part;
@@ -226,13 +227,14 @@ public static class AuditLanguage
          return qualityComparison != 0 ? qualityComparison : left.Index.CompareTo(right.Index);
       });
 
+      var seen = new HashSet<string>(entries.Count, StringComparer.Ordinal);
       var result = new List<string>(entries.Count);
 
       for (var i = 0; i < entries.Count; i++)
       {
          var tag = entries[i].Tag;
 
-         if (!ContainsOrdinal(result, tag))
+         if (seen.Add(tag))
          {
             result.Add(tag);
          }
@@ -262,13 +264,40 @@ public static class AuditLanguage
             remaining = [];
          }
 
-         if (segment.Length > 2
-            && (segment[0] is 'q' or 'Q')
-            && segment[1] == '='
-            && double.TryParse(segment[2..].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed))
+         if (segment.IsEmpty)
          {
-            quality = Math.Clamp(parsed, 0.0, 1.0);
+            continue;
          }
+
+         var equalsIndex = segment.IndexOf('=');
+
+         if (equalsIndex < 0)
+         {
+            if (segment.Equals("q", StringComparison.OrdinalIgnoreCase))
+            {
+               return -1.0;
+            }
+
+            continue;
+         }
+
+         var key = segment[..equalsIndex].Trim();
+
+         if (!key.Equals("q", StringComparison.OrdinalIgnoreCase))
+         {
+            continue;
+         }
+
+         var rawValue = segment[(equalsIndex + 1)..].Trim();
+
+         if (!double.TryParse(rawValue, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var parsed)
+            || !double.IsFinite(parsed)
+            || parsed is < 0.0 or > 1.0)
+         {
+            return -1.0;
+         }
+
+         quality = parsed;
       }
 
       return quality;
@@ -324,19 +353,6 @@ public static class AuditLanguage
       }
 
       matched = null;
-      return false;
-   }
-
-   private static bool ContainsOrdinal(List<string> list, string candidate)
-   {
-      for (var i = 0; i < list.Count; i++)
-      {
-         if (string.Equals(list[i], candidate, StringComparison.Ordinal))
-         {
-            return true;
-         }
-      }
-
       return false;
    }
 }

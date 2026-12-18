@@ -81,7 +81,7 @@ public sealed class GovernanceAndHydrationTests
          EventCodes = ["audit.log.queried"]
       });
 
-      await Assert.That(metaReads.Items.Count).IsEqualTo(2);
+      await Assert.That(metaReads.Items.Count).IsEqualTo(3);
       await Assert.That(metaReads.Items[0].ActorId).IsEqualTo("auditor-1");
       await Assert.That(metaReads.Items[0].Severity).IsEqualTo(AuditSeverity.Notice);
    }

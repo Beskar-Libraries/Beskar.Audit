@@ -17,7 +17,8 @@ public sealed class HmacAuditCheckpointSigner : IAuditCheckpointSigner, IDisposa
    private const string KeyDomainPrefix = "beskar.audit.ckpt.key.v1|";
 
    private readonly byte[] _key;
-   private int _disposed;
+   private readonly Lock _keyLock = new();
+   private bool _disposed;
 
    /// <inheritdoc />
    public string KeyId { get; }
@@ -72,36 +73,54 @@ public sealed class HmacAuditCheckpointSigner : IAuditCheckpointSigner, IDisposa
    /// <inheritdoc />
    public byte[] Sign(ReadOnlySpan<byte> payload)
    {
-      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+      using (_keyLock.EnterScope())
+      {
+         ObjectDisposedException.ThrowIf(_disposed, this);
 
-      var mac = new byte[TagSizeBytes];
-      HMACSHA256.HashData(_key, payload, mac);
+         var mac = new byte[TagSizeBytes];
+         HMACSHA256.HashData(_key, payload, mac);
 
-      return mac;
+         return mac;
+      }
    }
 
    /// <inheritdoc />
    public bool Verify(ReadOnlySpan<byte> payload, ReadOnlySpan<byte> signature)
    {
-      if (Volatile.Read(ref _disposed) != 0 || signature.Length != TagSizeBytes)
+      if (signature.Length != TagSizeBytes)
       {
          return false;
       }
 
       Span<byte> expected = stackalloc byte[TagSizeBytes];
-      HMACSHA256.HashData(_key, payload, expected);
 
-      return CryptographicOperations.FixedTimeEquals(expected, signature);
+      using (_keyLock.EnterScope())
+      {
+         if (_disposed)
+         {
+            return false;
+         }
+
+         HMACSHA256.HashData(_key, payload, expected);
+      }
+
+      var valid = CryptographicOperations.FixedTimeEquals(expected, signature);
+      CryptographicOperations.ZeroMemory(expected);
+      return valid;
    }
 
    /// <inheritdoc />
    public void Dispose()
    {
-      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      using (_keyLock.EnterScope())
       {
-         return;
-      }
+         if (_disposed)
+         {
+            return;
+         }
 
-      CryptographicOperations.ZeroMemory(_key);
+         _disposed = true;
+         CryptographicOperations.ZeroMemory(_key);
+      }
    }
 }

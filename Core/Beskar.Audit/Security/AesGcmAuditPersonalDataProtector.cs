@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using Beskar.Audit.Contracts.Interfaces;
@@ -125,7 +126,14 @@ public sealed class AesGcmAuditPersonalDataProtector(
          return ErasedPlaceholder;
       }
 
-      var maxDecodedBytes = ((base64Span.Length + 3) / 4) * 3;
+      var maxDecodedBytesLong = (((long)base64Span.Length + 3L) / 4L) * 3L;
+
+      if (maxDecodedBytesLong > int.MaxValue)
+      {
+         return ErasedPlaceholder;
+      }
+
+      var maxDecodedBytes = (int)maxDecodedBytesLong;
       Span<byte> packetStack = stackalloc byte[StackByteThreshold];
       using var packetOwner = maxDecodedBytes <= packetStack.Length
          ? new SpanOwner<byte>(packetStack[..maxDecodedBytes])
@@ -181,14 +189,17 @@ public sealed class AesGcmAuditPersonalDataProtector(
    }
 
    private static int GetAadByteCount(ReadOnlySpan<char> subject, ReadOnlySpan<char> propertyName)
-      => Encoding.UTF8.GetByteCount(subject) + 1 + Encoding.UTF8.GetMaxByteCount(propertyName.Length);
+      => 4 + Encoding.UTF8.GetByteCount(subject) + 1 + Encoding.UTF8.GetMaxByteCount(propertyName.Length);
 
    private static int WriteAadBytes(
       ReadOnlySpan<char> subject,
       ReadOnlySpan<char> propertyName,
       Span<byte> destination)
    {
-      var written = Encoding.UTF8.GetBytes(subject, destination);
+      var subjectBytes = Encoding.UTF8.GetBytes(subject, destination[4..]);
+      BinaryPrimitives.WriteInt32BigEndian(destination, subjectBytes);
+
+      var written = 4 + subjectBytes;
       destination[written++] = (byte)'|';
 
       Span<char> lowerStack = stackalloc char[StackCharThreshold];

@@ -11,7 +11,8 @@ public sealed class EcdsaAuditCheckpointSigner : IAuditCheckpointSigner, IDispos
 {
    private readonly ECDsa _ecdsa;
    private readonly bool _ownsKey;
-   private int _disposed;
+   private readonly Lock _gate = new();
+   private bool _disposed;
 
    /// <inheritdoc />
    public string KeyId { get; }
@@ -29,11 +30,13 @@ public sealed class EcdsaAuditCheckpointSigner : IAuditCheckpointSigner, IDispos
       KeyId = keyId;
    }
 
-   /// <summary>Creates a signer wrapping an existing <see cref="ECDsa"/> key instance.</summary>
+   /// <summary>Creates a signer wrapping an existing <see cref="ECDsa"/> NIST P-256 key instance.</summary>
    public EcdsaAuditCheckpointSigner(ECDsa ecdsa, string keyId = "es256-v1", bool ownsKey = false)
    {
       ArgumentNullException.ThrowIfNull(ecdsa);
       ArgumentException.ThrowIfNullOrWhiteSpace(keyId);
+
+      ValidateNistP256(ecdsa);
 
       _ecdsa = ecdsa;
       _ownsKey = ownsKey;
@@ -43,17 +46,21 @@ public sealed class EcdsaAuditCheckpointSigner : IAuditCheckpointSigner, IDispos
    /// <summary>Exports the SubjectPublicKeyInfo public key in PEM format for offline auditors.</summary>
    public string ExportPublicKeyPem()
    {
-      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-      return _ecdsa.ExportSubjectPublicKeyInfoPem();
+      using (_gate.EnterScope())
+      {
+         ObjectDisposedException.ThrowIf(_disposed, this);
+         return _ecdsa.ExportSubjectPublicKeyInfoPem();
+      }
    }
 
    /// <summary>Exports the PKCS#8 private key in PEM format.</summary>
    public string ExportPrivateKeyPem()
    {
-      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-      return _ecdsa.ExportPkcs8PrivateKeyPem();
+      using (_gate.EnterScope())
+      {
+         ObjectDisposedException.ThrowIf(_disposed, this);
+         return _ecdsa.ExportPkcs8PrivateKeyPem();
+      }
    }
 
    /// <summary>Creates a verification-only signer from a PEM-encoded ECDSA public key.</summary>
@@ -62,9 +69,17 @@ public sealed class EcdsaAuditCheckpointSigner : IAuditCheckpointSigner, IDispos
       ArgumentException.ThrowIfNullOrWhiteSpace(publicKeyPem);
 
       var ecdsa = ECDsa.Create();
-      ecdsa.ImportFromPem(publicKeyPem);
 
-      return new EcdsaAuditCheckpointSigner(ecdsa, keyId, ownsKey: true);
+      try
+      {
+         ecdsa.ImportFromPem(publicKeyPem);
+         return new EcdsaAuditCheckpointSigner(ecdsa, keyId, ownsKey: true);
+      }
+      catch
+      {
+         ecdsa.Dispose();
+         throw;
+      }
    }
 
    /// <summary>Creates a signer from a PEM-encoded ECDSA private key.</summary>
@@ -73,41 +88,82 @@ public sealed class EcdsaAuditCheckpointSigner : IAuditCheckpointSigner, IDispos
       ArgumentException.ThrowIfNullOrWhiteSpace(privateKeyPem);
 
       var ecdsa = ECDsa.Create();
-      ecdsa.ImportFromPem(privateKeyPem);
 
-      return new EcdsaAuditCheckpointSigner(ecdsa, keyId, ownsKey: true);
+      try
+      {
+         ecdsa.ImportFromPem(privateKeyPem);
+         return new EcdsaAuditCheckpointSigner(ecdsa, keyId, ownsKey: true);
+      }
+      catch
+      {
+         ecdsa.Dispose();
+         throw;
+      }
    }
 
    /// <inheritdoc />
    public byte[] Sign(ReadOnlySpan<byte> payload)
    {
-      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-      return _ecdsa.SignData(payload, HashAlgorithmName.SHA256);
+      using (_gate.EnterScope())
+      {
+         ObjectDisposedException.ThrowIf(_disposed, this);
+         return _ecdsa.SignData(payload, HashAlgorithmName.SHA256);
+      }
    }
 
    /// <inheritdoc />
    public bool Verify(ReadOnlySpan<byte> payload, ReadOnlySpan<byte> signature)
    {
-      if (Volatile.Read(ref _disposed) != 0 || signature.IsEmpty)
+      if (signature.IsEmpty)
       {
          return false;
       }
 
-      return _ecdsa.VerifyData(payload, signature, HashAlgorithmName.SHA256);
+      using (_gate.EnterScope())
+      {
+         if (_disposed)
+         {
+            return false;
+         }
+
+         return _ecdsa.VerifyData(payload, signature, HashAlgorithmName.SHA256);
+      }
    }
 
    /// <inheritdoc />
    public void Dispose()
    {
-      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      using (_gate.EnterScope())
       {
-         return;
+         if (_disposed)
+         {
+            return;
+         }
+
+         _disposed = true;
+
+         if (_ownsKey)
+         {
+            _ecdsa.Dispose();
+         }
+      }
+   }
+
+   private static void ValidateNistP256(ECDsa ecdsa)
+   {
+      if (ecdsa.KeySize != 256)
+      {
+         throw new ArgumentException("ECDSA key must use the NIST P-256 curve (256-bit key size).", nameof(ecdsa));
       }
 
-      if (_ownsKey)
+      var parameters = ecdsa.ExportParameters(includePrivateParameters: false);
+      var oid = parameters.Curve.Oid?.Value;
+      var expectedOid = ECCurve.NamedCurves.nistP256.Oid.Value;
+
+      if (!string.IsNullOrEmpty(oid)
+         && !string.Equals(oid, expectedOid, StringComparison.Ordinal))
       {
-         _ecdsa.Dispose();
+         throw new ArgumentException("ECDSA key must use the NIST P-256 curve.", nameof(ecdsa));
       }
    }
 }

@@ -61,6 +61,7 @@ public sealed class CachingAuditBatchEntityResolver : IAuditBatchEntityResolver
 
       var now = _timeProvider.GetUtcNow();
       var result = new Dictionary<string, AuditResolvedEntity>(ids.Count, StringComparer.Ordinal);
+      HashSet<string>? missSet = null;
       List<string>? misses = null;
 
       foreach (var id in ids)
@@ -76,9 +77,14 @@ public sealed class CachingAuditBatchEntityResolver : IAuditBatchEntityResolver
          }
          else
          {
-            Interlocked.Increment(ref _misses);
-            misses ??= [];
-            misses.Add(id);
+            missSet ??= new HashSet<string>(StringComparer.Ordinal);
+
+            if (missSet.Add(id))
+            {
+               Interlocked.Increment(ref _misses);
+               misses ??= [];
+               misses.Add(id);
+            }
          }
       }
 
@@ -88,14 +94,15 @@ public sealed class CachingAuditBatchEntityResolver : IAuditBatchEntityResolver
       }
 
       var fetched = await _inner.ResolveBatchAsync(misses, ct).ConfigureAwait(false);
+      var fetchedAt = _timeProvider.GetUtcNow();
 
       if (_cache.Count + misses.Count > _maxEntries)
       {
-         PruneExpired(now);
+         PruneExpired(fetchedAt);
       }
 
-      var positiveExpiry = now + _ttl;
-      var negativeExpiry = now + _negativeTtl;
+      var positiveExpiry = fetchedAt + _ttl;
+      var negativeExpiry = fetchedAt + _negativeTtl;
 
       for (var i = 0; i < misses.Count; i++)
       {

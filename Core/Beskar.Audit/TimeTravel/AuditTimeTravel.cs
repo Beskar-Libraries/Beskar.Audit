@@ -162,61 +162,73 @@ public static class AuditTimeTravel
             continue;
          }
 
-         using var document = JsonDocument.Parse(record.PayloadUtf8);
+         JsonDocument document;
 
-         if (document.RootElement.ValueKind != JsonValueKind.Object)
+         try
+         {
+            document = JsonDocument.Parse(record.PayloadUtf8);
+         }
+         catch (JsonException)
          {
             continue;
          }
 
-         if (document.RootElement.TryGetProperty("changes", out var changes)
-            && changes.ValueKind == JsonValueKind.Object)
+         using (document)
          {
-            foreach (var property in changes.EnumerateObject())
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
             {
-               if (!string.Equals(property.Name, fieldName, StringComparison.OrdinalIgnoreCase)
-                  || property.Value.ValueKind != JsonValueKind.Object)
-               {
-                  continue;
-               }
-
-               AuditFieldValue? before = property.Value.TryGetProperty("before", out var beforeElement)
-                  ? ToFieldValue(property.Name, beforeElement, protector)
-                  : null;
-
-               AuditFieldValue? after = property.Value.TryGetProperty("after", out var afterElement)
-                  ? ToFieldValue(property.Name, afterElement, protector)
-                  : null;
-
-               history.Add(new AuditFieldChangePoint(
-                  record.Id,
-                  record.OccurredAtUtc,
-                  record.ScopeSequence,
-                  record.EventCode,
-                  record.ActorId,
-                  before,
-                  after));
+               continue;
             }
-         }
-         else
-         {
-            foreach (var property in document.RootElement.EnumerateObject())
+
+            if (document.RootElement.TryGetProperty("changes", out var changes)
+               && changes.ValueKind == JsonValueKind.Object)
             {
-               if (!string.Equals(property.Name, fieldName, StringComparison.OrdinalIgnoreCase))
+               foreach (var property in changes.EnumerateObject())
                {
-                  continue;
+                  if (!string.Equals(property.Name, fieldName, StringComparison.OrdinalIgnoreCase)
+                     || property.Value.ValueKind != JsonValueKind.Object)
+                  {
+                     continue;
+                  }
+
+                  AuditFieldValue? before = property.Value.TryGetProperty("before", out var beforeElement)
+                     ? ToFieldValue(property.Name, beforeElement, protector)
+                     : null;
+
+                  AuditFieldValue? after = property.Value.TryGetProperty("after", out var afterElement)
+                     ? ToFieldValue(property.Name, afterElement, protector)
+                     : null;
+
+                  history.Add(new AuditFieldChangePoint(
+                     record.Id,
+                     record.OccurredAtUtc,
+                     record.ScopeSequence,
+                     record.EventCode,
+                     record.ActorId,
+                     before,
+                     after));
                }
+            }
+            else
+            {
+               foreach (var property in document.RootElement.EnumerateObject())
+               {
+                  if (!string.Equals(property.Name, fieldName, StringComparison.OrdinalIgnoreCase))
+                  {
+                     continue;
+                  }
 
-               var value = ToFieldValue(property.Name, property.Value, protector);
+                  var value = ToFieldValue(property.Name, property.Value, protector);
 
-               history.Add(new AuditFieldChangePoint(
-                  record.Id,
-                  record.OccurredAtUtc,
-                  record.ScopeSequence,
-                  record.EventCode,
-                  record.ActorId,
-                  null,
-                  value));
+                  history.Add(new AuditFieldChangePoint(
+                     record.Id,
+                     record.OccurredAtUtc,
+                     record.ScopeSequence,
+                     record.EventCode,
+                     record.ActorId,
+                     null,
+                     value));
+               }
             }
          }
       }
@@ -346,70 +358,90 @@ public static class AuditTimeTravel
          return false;
       }
 
-      using var document = JsonDocument.Parse(record.PayloadUtf8);
+      JsonDocument document;
 
-      if (document.RootElement.ValueKind != JsonValueKind.Object)
+      try
+      {
+         document = JsonDocument.Parse(record.PayloadUtf8);
+      }
+      catch (JsonException)
       {
          return false;
       }
 
-      var isDeleteEvent = record.EventCode.EndsWith(".deleted", StringComparison.OrdinalIgnoreCase);
-
-      if (document.RootElement.TryGetProperty("changes", out var changes)
-         && changes.ValueKind == JsonValueKind.Object)
+      using (document)
       {
-         if (isDeleteEvent)
+         if (document.RootElement.ValueKind != JsonValueKind.Object)
          {
+            return false;
+         }
+
+         var isDeleteEvent = record.EventCode.EndsWith(".deleted", StringComparison.OrdinalIgnoreCase);
+
+         if (document.RootElement.TryGetProperty("changes", out var changes)
+            && changes.ValueKind == JsonValueKind.Object)
+         {
+            if (isDeleteEvent)
+            {
+               foreach (var property in changes.EnumerateObject())
+               {
+                  if (property.Value.ValueKind == JsonValueKind.Object
+                     && !state.ContainsKey(property.Name)
+                     && property.Value.TryGetProperty("before", out var beforeElement))
+                  {
+                     state[property.Name] = ToFieldValue(property.Name, beforeElement, protector);
+                  }
+               }
+
+               isDeleted = true;
+               deletedAtUtc = record.OccurredAtUtc;
+               return true;
+            }
+
+            var anyApplied = false;
+
             foreach (var property in changes.EnumerateObject())
             {
                if (property.Value.ValueKind == JsonValueKind.Object
-                  && !state.ContainsKey(property.Name)
-                  && property.Value.TryGetProperty("before", out var beforeElement))
+                  && property.Value.TryGetProperty("after", out var afterElement))
                {
-                  state[property.Name] = ToFieldValue(property.Name, beforeElement, protector);
+                  state[property.Name] = ToFieldValue(property.Name, afterElement, protector);
+                  anyApplied = true;
                }
             }
 
+            if (anyApplied)
+            {
+               isDeleted = false;
+               deletedAtUtc = null;
+            }
+
+            return anyApplied;
+         }
+
+         if (isDeleteEvent)
+         {
             isDeleted = true;
             deletedAtUtc = record.OccurredAtUtc;
             return true;
          }
 
-         isDeleted = false;
-         deletedAtUtc = null;
-         var anyApplied = false;
+         var updated = false;
 
-         foreach (var property in changes.EnumerateObject())
+         foreach (var property in document.RootElement.EnumerateObject())
          {
-            if (property.Value.ValueKind == JsonValueKind.Object
-               && property.Value.TryGetProperty("after", out var afterElement))
-            {
-               state[property.Name] = ToFieldValue(property.Name, afterElement, protector);
-               anyApplied = true;
-            }
+            state[property.Name] = ToFieldValue(property.Name, property.Value, protector);
+            updated = true;
          }
 
-         return anyApplied;
+         if (updated)
+         {
+            isDeleted = false;
+            deletedAtUtc = null;
+         }
+
+         return updated;
       }
-
-      if (isDeleteEvent)
-      {
-         isDeleted = true;
-         deletedAtUtc = record.OccurredAtUtc;
-         return true;
-      }
-
-      isDeleted = false;
-      deletedAtUtc = null;
-      var updated = false;
-
-      foreach (var property in document.RootElement.EnumerateObject())
-      {
-         state[property.Name] = ToFieldValue(property.Name, property.Value, protector);
-         updated = true;
-      }
-
-      return updated;
    }
 
    private static AuditFieldValue ToFieldValue(
@@ -423,15 +455,98 @@ public static class AuditTimeTravel
 
          if (text is not null && text.StartsWith(EncryptedPrefix, StringComparison.Ordinal))
          {
-            var resolved = protector is not null
-               ? protector.Unprotect(propertyName, text) ?? ErasedPlaceholder
-               : ProtectedPlaceholder;
-
+            var resolved = ResolveProtectedString(propertyName, text, protector);
             return new AuditFieldValue(EncodeJsonString(resolved), JsonValueKind.String);
          }
       }
+      else if (element.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+      {
+         var raw = element.GetRawText();
+
+         if (!raw.Contains(EncryptedPrefix, StringComparison.Ordinal))
+         {
+            return new AuditFieldValue(raw, element.ValueKind);
+         }
+
+         return new AuditFieldValue(SanitizeContainerJson(propertyName, element, protector), element.ValueKind);
+      }
 
       return new AuditFieldValue(element.GetRawText(), element.ValueKind);
+   }
+
+   private static string ResolveProtectedString(
+      string propertyName,
+      string protectedValue,
+      IAuditPersonalDataProtector? protector)
+      => protector is not null
+         ? protector.Unprotect(propertyName, protectedValue) ?? ErasedPlaceholder
+         : ProtectedPlaceholder;
+
+   private static string SanitizeContainerJson(
+      string propertyName,
+      JsonElement element,
+      IAuditPersonalDataProtector? protector)
+   {
+      var buffer = new ArrayBufferWriter<byte>(128);
+
+      using (var writer = new Utf8JsonWriter(buffer))
+      {
+         WriteSanitizedElement(writer, propertyName, element, protector);
+         writer.Flush();
+      }
+
+      return Encoding.UTF8.GetString(buffer.WrittenSpan);
+   }
+
+   private static void WriteSanitizedElement(
+      Utf8JsonWriter writer,
+      string propertyName,
+      JsonElement element,
+      IAuditPersonalDataProtector? protector)
+   {
+      switch (element.ValueKind)
+      {
+         case JsonValueKind.String:
+            var text = element.GetString();
+
+            if (text is not null && text.StartsWith(EncryptedPrefix, StringComparison.Ordinal))
+            {
+               writer.WriteStringValue(ResolveProtectedString(propertyName, text, protector));
+            }
+            else
+            {
+               writer.WriteStringValue(text);
+            }
+
+            break;
+
+         case JsonValueKind.Object:
+            writer.WriteStartObject();
+
+            foreach (var property in element.EnumerateObject())
+            {
+               writer.WritePropertyName(property.Name);
+               WriteSanitizedElement(writer, property.Name, property.Value, protector);
+            }
+
+            writer.WriteEndObject();
+            break;
+
+         case JsonValueKind.Array:
+            writer.WriteStartArray();
+
+            foreach (var item in element.EnumerateArray())
+            {
+               WriteSanitizedElement(writer, propertyName, item, protector);
+            }
+
+            writer.WriteEndArray();
+            break;
+
+         default:
+            element.WriteTo(writer);
+            break;
+      }
    }
 
    private static string EncodeJsonString(string value)

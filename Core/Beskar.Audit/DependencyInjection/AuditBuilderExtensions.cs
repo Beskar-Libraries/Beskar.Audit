@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using Beskar.Audit.Contracts.Interfaces;
 using Beskar.Audit.Hydration;
+using Beskar.Audit.Recording;
 using Beskar.Audit.Security;
 using Beskar.Audit.Streaming;
 using Beskar.Audit.Telemetry;
@@ -53,7 +54,7 @@ public static class AuditBuilderExtensions
          ArgumentNullException.ThrowIfNull(builder);
          ArgumentException.ThrowIfNullOrWhiteSpace(hashSecret);
 
-         builder.Services.Replace(ServiceDescriptor.Singleton<IAuditRedactor>(new DefaultAuditRedactor(hashSecret)));
+         builder.Services.Replace(ServiceDescriptor.Singleton<IAuditRedactor>(_ => new DefaultAuditRedactor(hashSecret)));
          return builder;
       }
 
@@ -144,10 +145,15 @@ public static class AuditBuilderExtensions
       {
          ArgumentNullException.ThrowIfNull(builder);
 
-         var stream = new AuditLiveStream(defaultSubscriberCapacity);
-         builder.Services.TryAddSingleton(stream);
+         var hasStream = builder.Services.Any(static descriptor => descriptor.ServiceType == typeof(AuditLiveStream));
+
+         builder.Services.TryAddSingleton(_ => new AuditLiveStream(defaultSubscriberCapacity));
          builder.Services.TryAddSingleton<IAuditLiveStream>(static provider => provider.GetRequiredService<AuditLiveStream>());
-         builder.Services.AddSingleton<IAuditSink>(static provider => provider.GetRequiredService<AuditLiveStream>());
+
+         if (!hasStream)
+         {
+            builder.Services.AddSingleton<IAuditSink>(static provider => provider.GetRequiredService<AuditLiveStream>());
+         }
 
          return builder;
       }
@@ -177,13 +183,20 @@ public static class AuditBuilderExtensions
       {
          ArgumentNullException.ThrowIfNull(builder);
 
+         var hasEngine = builder.Services.Any(static descriptor => descriptor.ServiceType == typeof(AuditAnomalyEngine));
+
          builder.Services.TryAddSingleton(provider => new AuditAnomalyEngine(
             rules: provider.GetServices<IAuditAnomalyRule>(),
             alertHandlers: provider.GetServices<IAuditAlertHandler>(),
+            timeProvider: provider.GetService<AuditRecorderOptions>()?.TimeProvider,
             metrics: provider.GetRequiredService<AuditMetrics>(),
             maxRecentAlerts: maxRecentAlerts));
 
-         builder.Services.AddSingleton<IAuditSink>(static provider => provider.GetRequiredService<AuditAnomalyEngine>());
+         if (!hasEngine)
+         {
+            builder.Services.AddSingleton<IAuditSink>(static provider => provider.GetRequiredService<AuditAnomalyEngine>());
+         }
+
          return builder;
       }
 

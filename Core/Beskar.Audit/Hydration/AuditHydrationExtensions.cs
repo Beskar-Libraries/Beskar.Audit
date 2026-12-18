@@ -69,16 +69,18 @@ public static class AuditHydrationExtensions
          }
 
          var replacements = new List<(string Id, string DisplayName)>(2);
+         var actorAdded = false;
 
          if (!string.IsNullOrEmpty(record.ActorId)
             && page.TryResolve(actorEntityType, record.ActorId, out var actor)
             && !string.IsNullOrEmpty(actor?.DisplayName))
          {
             replacements.Add((record.ActorId, actor.DisplayName));
+            actorAdded = true;
          }
 
          if (!string.IsNullOrEmpty(record.TargetId)
-            && !string.Equals(record.TargetId, record.ActorId, StringComparison.Ordinal)
+            && (!actorAdded || !string.Equals(record.TargetId, record.ActorId, StringComparison.Ordinal))
             && page.TryResolve(targetEntityType, record.TargetId, out var target)
             && !string.IsNullOrEmpty(target?.DisplayName))
          {
@@ -91,14 +93,7 @@ public static class AuditHydrationExtensions
          }
 
          replacements.Sort(static (left, right) => right.Id.Length.CompareTo(left.Id.Length));
-         var current = message;
-
-         for (var i = 0; i < replacements.Count; i++)
-         {
-            current = ReplaceTokenBoundary(current, replacements[i].Id, replacements[i].DisplayName);
-         }
-
-         return current;
+         return ReplaceTokenBoundaries(message, replacements);
       }
    }
 
@@ -124,18 +119,9 @@ public static class AuditHydrationExtensions
       }
    }
 
-   private static string ReplaceTokenBoundary(string input, string token, string replacement)
+   private static string ReplaceTokenBoundaries(string input, List<(string Id, string DisplayName)> replacements)
    {
       var inputSpan = input.AsSpan();
-      var tokenSpan = token.AsSpan();
-      var replacementSpan = replacement.AsSpan();
-      var index = inputSpan.IndexOf(tokenSpan, StringComparison.Ordinal);
-
-      if (index < 0)
-      {
-         return input;
-      }
-
       var writer = new BufferWriter<char>(stackalloc char[StackCharThreshold]);
 
       try
@@ -143,29 +129,40 @@ public static class AuditHydrationExtensions
          var position = 0;
          var replaced = false;
 
-         while (index >= 0)
+         while (position < inputSpan.Length)
          {
-            var leftOk = index == 0 || !IsIdentifierChar(inputSpan[index - 1]);
-            var end = index + tokenSpan.Length;
-            var rightOk = end >= inputSpan.Length || !IsIdentifierChar(inputSpan[end]);
+            var bestIndex = -1;
+            var bestReplacementIndex = -1;
 
-            if (leftOk && rightOk)
+            for (var i = 0; i < replacements.Count; i++)
             {
-               writer.Write(inputSpan[position..index]);
-               writer.Write(replacementSpan);
+               var matchIndex = FindNextTokenBoundary(inputSpan, position, replacements[i].Id.AsSpan());
 
-               position = end;
-               replaced = true;
+               if (matchIndex < 0)
+               {
+                  continue;
+               }
 
-               var nextRelative = inputSpan[position..].IndexOf(tokenSpan, StringComparison.Ordinal);
-               index = nextRelative >= 0 ? position + nextRelative : -1;
+               if (bestIndex < 0
+                  || matchIndex < bestIndex
+                  || (matchIndex == bestIndex && replacements[i].Id.Length > replacements[bestReplacementIndex].Id.Length))
+               {
+                  bestIndex = matchIndex;
+                  bestReplacementIndex = i;
+               }
             }
-            else
+
+            if (bestIndex < 0)
             {
-               var searchStart = index + 1;
-               var nextRelative = inputSpan[searchStart..].IndexOf(tokenSpan, StringComparison.Ordinal);
-               index = nextRelative >= 0 ? searchStart + nextRelative : -1;
+               break;
             }
+
+            var match = replacements[bestReplacementIndex];
+            writer.Write(inputSpan[position..bestIndex]);
+            writer.Write(match.DisplayName.AsSpan());
+
+            position = bestIndex + match.Id.Length;
+            replaced = true;
          }
 
          if (!replaced)
@@ -180,6 +177,38 @@ public static class AuditHydrationExtensions
       {
          writer.Dispose();
       }
+   }
+
+   private static int FindNextTokenBoundary(
+      ReadOnlySpan<char> inputSpan,
+      int startPosition,
+      ReadOnlySpan<char> tokenSpan)
+   {
+      var searchStart = startPosition;
+
+      while (searchStart <= inputSpan.Length - tokenSpan.Length)
+      {
+         var relative = inputSpan[searchStart..].IndexOf(tokenSpan, StringComparison.Ordinal);
+
+         if (relative < 0)
+         {
+            return -1;
+         }
+
+         var index = searchStart + relative;
+         var leftOk = index == 0 || !IsIdentifierChar(inputSpan[index - 1]);
+         var end = index + tokenSpan.Length;
+         var rightOk = end >= inputSpan.Length || !IsIdentifierChar(inputSpan[end]);
+
+         if (leftOk && rightOk)
+         {
+            return index;
+         }
+
+         searchStart = index + 1;
+      }
+
+      return -1;
    }
 
    private static bool IsIdentifierChar(char ch)

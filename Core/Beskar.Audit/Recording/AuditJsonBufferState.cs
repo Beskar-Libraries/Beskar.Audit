@@ -26,7 +26,7 @@ internal sealed class AuditJsonBufferState : IDisposable
          return false;
       }
 
-      Buffer.ResetWrittenCount();
+      Buffer.Clear();
       Writer.Reset(Buffer);
       return true;
    }

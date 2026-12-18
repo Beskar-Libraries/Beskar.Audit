@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using Beskar.Audit.Contracts.Enums;
@@ -22,9 +23,9 @@ public sealed class TelemetryAndDispatcherTests
    {
       AuditMetrics.Shared.Dispose();
 
-      var observedLongs = new Dictionary<string, long>(StringComparer.Ordinal);
-      var observedDoubles = new Dictionary<string, double>(StringComparer.Ordinal);
-      var observedInts = new Dictionary<string, int>(StringComparer.Ordinal);
+      var observedLongs = new ConcurrentDictionary<string, long>(StringComparer.Ordinal);
+      var observedDoubles = new ConcurrentDictionary<string, double>(StringComparer.Ordinal);
+      var observedInts = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
 
       using var meterListener = new MeterListener();
       meterListener.InstrumentPublished = (instrument, listener) =>
@@ -37,17 +38,17 @@ public sealed class TelemetryAndDispatcherTests
 
       meterListener.SetMeasurementEventCallback<long>((inst, value, _, _) =>
       {
-         observedLongs[inst.Name] = observedLongs.GetValueOrDefault(inst.Name) + value;
+         observedLongs.AddOrUpdate(inst.Name, value, (_, existing) => existing + value);
       });
 
       meterListener.SetMeasurementEventCallback<double>((inst, value, _, _) =>
       {
-         observedDoubles[inst.Name] = observedDoubles.GetValueOrDefault(inst.Name) + value;
+         observedDoubles.AddOrUpdate(inst.Name, value, (_, existing) => existing + value);
       });
 
       meterListener.SetMeasurementEventCallback<int>((inst, value, _, _) =>
       {
-         observedInts[inst.Name] = observedInts.GetValueOrDefault(inst.Name) + value;
+         observedInts.AddOrUpdate(inst.Name, value, (_, existing) => existing + value);
       });
 
       meterListener.Start();
@@ -78,12 +79,12 @@ public sealed class TelemetryAndDispatcherTests
       metrics.Dispose();
       metrics.Dispose();
 
-      var startedActivities = new List<string>();
+      var startedActivities = new ConcurrentQueue<string>();
       using var activityListener = new ActivityListener
       {
          ShouldListenTo = static source => source.Name == AuditActivitySource.Name,
          Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
-         ActivityStarted = a => startedActivities.Add(a.DisplayName)
+         ActivityStarted = a => startedActivities.Enqueue(a.DisplayName)
       };
 
       ActivitySource.AddActivityListener(activityListener);

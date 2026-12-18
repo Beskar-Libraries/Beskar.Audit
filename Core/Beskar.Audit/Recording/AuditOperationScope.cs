@@ -23,7 +23,10 @@ public sealed class AuditOperationScope : IAuditOperationScope
    private readonly AuditOperationScope? _parent;
    private readonly IDisposable _ambientGuard;
    private readonly Activity? _activity;
+   private readonly TimeProvider _timeProvider;
+
    private readonly long _startTimestamp;
+   private readonly Lock _gate = new();
    private readonly Dictionary<string, string?> _details = new(StringComparer.Ordinal);
 
    private readonly string? _actorId;
@@ -32,10 +35,9 @@ public sealed class AuditOperationScope : IAuditOperationScope
    private readonly AuditSeverity _severity;
 
    private int _childCount;
-   private int _completed;
    private AuditOperationStatus _status = AuditOperationStatus.InProgress;
    private string? _failureReason;
-   private AuditOperationSummary? _summary;
+   private Task<AuditOperationSummary>? _completionTask;
 
    /// <inheritdoc />
    public AuditOperationId OperationId { get; }
@@ -82,7 +84,8 @@ public sealed class AuditOperationScope : IAuditOperationScope
       _targetId = targetId;
       _category = category;
       _severity = severity;
-      _startTimestamp = Stopwatch.GetTimestamp();
+      _timeProvider = timeProvider;
+      _startTimestamp = timeProvider.GetTimestamp();
 
       OperationId = AuditOperationId.NewId(timeProvider.GetUtcNow());
       OperationName = operationName;
@@ -90,12 +93,20 @@ public sealed class AuditOperationScope : IAuditOperationScope
 
       _ambientGuard = AuditAmbientContext.Push(
          actorId: actorId,
-         correlationId: OperationId.Value.ToString("N"),
+         correlationId: OperationId.Value.ToString("N", CultureInfo.InvariantCulture),
          operationId: OperationId);
 
-      _activity = enableTracing
-         ? AuditActivitySource.StartOperationActivity(operationName, scopeType, scopeId)
-         : null;
+      try
+      {
+         _activity = enableTracing
+            ? AuditActivitySource.StartOperationActivity(operationName, scopeType, scopeId)
+            : null;
+      }
+      catch
+      {
+         _ambientGuard.Dispose();
+         throw;
+      }
 
       ActiveOperation.Value = this;
    }
@@ -108,15 +119,28 @@ public sealed class AuditOperationScope : IAuditOperationScope
    {
       ArgumentException.ThrowIfNullOrWhiteSpace(key);
 
-      _details[key] = value;
+      using (_gate.EnterScope())
+      {
+         if (_completionTask is null)
+         {
+            _details[key] = value;
+         }
+      }
+
       return this;
    }
 
    /// <inheritdoc />
    public void MarkFailed(string? reason = null)
    {
-      _status = AuditOperationStatus.Failed;
-      _failureReason = reason;
+      using (_gate.EnterScope())
+      {
+         if (_completionTask is null)
+         {
+            _status = AuditOperationStatus.Failed;
+            _failureReason = reason;
+         }
+      }
    }
 
    /// <summary>Marks this operation as failed using details from <paramref name="exception"/>.</summary>
@@ -124,45 +148,81 @@ public sealed class AuditOperationScope : IAuditOperationScope
    {
       ArgumentNullException.ThrowIfNull(exception);
 
-      _status = AuditOperationStatus.Failed;
-      _failureReason = $"{exception.GetType().Name}: {exception.Message}";
+      using (_gate.EnterScope())
+      {
+         if (_completionTask is null)
+         {
+            _status = AuditOperationStatus.Failed;
+            _failureReason = $"{exception.GetType().Name}: {exception.Message}";
+         }
+      }
    }
 
    /// <inheritdoc />
    public void MarkCancelled()
-      => _status = AuditOperationStatus.Cancelled;
+   {
+      using (_gate.EnterScope())
+      {
+         if (_completionTask is null)
+         {
+            _status = AuditOperationStatus.Cancelled;
+         }
+      }
+   }
 
    /// <inheritdoc />
    public ValueTask<AuditOperationSummary> CompleteAsync(CancellationToken ct = default)
    {
-      if (Interlocked.Exchange(ref _completed, 1) != 0)
-      {
-         return ValueTask.FromResult(_summary!);
-      }
+      TimeSpan duration;
+      int childCount;
+      AuditOperationStatus finalStatus;
+      string? failureReason;
+      KeyValuePair<string, string?>[] detailsSnapshot;
+      TaskCompletionSource<AuditOperationSummary> tcs;
 
-      var duration = Stopwatch.GetElapsedTime(_startTimestamp);
-      var childCount = ChildEventCount;
-
-      if (_status == AuditOperationStatus.InProgress)
+      using (_gate.EnterScope())
       {
-         _status = AuditOperationStatus.Succeeded;
+         if (_completionTask is not null)
+         {
+            return new ValueTask<AuditOperationSummary>(_completionTask);
+         }
+
+         duration = _timeProvider.GetElapsedTime(_startTimestamp);
+         childCount = ChildEventCount;
+
+         if (_status == AuditOperationStatus.InProgress)
+         {
+            _status = AuditOperationStatus.Succeeded;
+         }
+
+         finalStatus = _status;
+         failureReason = _failureReason;
+         detailsSnapshot = _details.Count == 0 ? [] : [.. _details];
+
+         tcs = new TaskCompletionSource<AuditOperationSummary>(TaskCreationOptions.RunContinuationsAsynchronously);
+         _completionTask = tcs.Task;
       }
 
       ActiveOperation.Value = _parent;
       _ambientGuard.Dispose();
 
-      return CompleteCoreAsync(duration, childCount, _status, ct);
+      _ = ExecuteCompletionAsync(tcs, duration, childCount, finalStatus, failureReason, detailsSnapshot, ct);
+      return new ValueTask<AuditOperationSummary>(tcs.Task);
    }
 
    /// <inheritdoc />
    public ValueTask DisposeAsync()
    {
-      if (Volatile.Read(ref _completed) != 0)
+      Task<AuditOperationSummary>? existing;
+
+      using (_gate.EnterScope())
       {
-         return ValueTask.CompletedTask;
+         existing = _completionTask;
       }
 
-      var task = CompleteAsync();
+      var task = existing is not null
+         ? new ValueTask<AuditOperationSummary>(existing)
+         : CompleteAsync();
 
       if (task.IsCompletedSuccessfully)
       {
@@ -175,10 +235,43 @@ public sealed class AuditOperationScope : IAuditOperationScope
          => await pending.ConfigureAwait(false);
    }
 
-   private async ValueTask<AuditOperationSummary> CompleteCoreAsync(
+   private async Task ExecuteCompletionAsync(
+      TaskCompletionSource<AuditOperationSummary> tcs,
       TimeSpan duration,
       int childCount,
       AuditOperationStatus finalStatus,
+      string? failureReason,
+      KeyValuePair<string, string?>[] detailsSnapshot,
+      CancellationToken ct)
+   {
+      try
+      {
+         var summary = await CompleteCoreAsync(
+            duration,
+            childCount,
+            finalStatus,
+            failureReason,
+            detailsSnapshot,
+            ct).ConfigureAwait(false);
+
+         tcs.TrySetResult(summary);
+      }
+      catch (OperationCanceledException ex)
+      {
+         tcs.TrySetCanceled(ex.CancellationToken);
+      }
+      catch (Exception ex)
+      {
+         tcs.TrySetException(ex);
+      }
+   }
+
+   private async Task<AuditOperationSummary> CompleteCoreAsync(
+      TimeSpan duration,
+      int childCount,
+      AuditOperationStatus finalStatus,
+      string? failureReason,
+      KeyValuePair<string, string?>[] detailsSnapshot,
       CancellationToken ct)
    {
       var summary = new AuditOperationSummary(
@@ -191,15 +284,13 @@ public sealed class AuditOperationScope : IAuditOperationScope
          finalStatus,
          childCount,
          duration,
-         _failureReason);
-
-      _summary = summary;
+         failureReason);
 
       try
       {
          using (AuditAmbientContext.Push(
             actorId: _actorId,
-            correlationId: OperationId.Value.ToString("N"),
+            correlationId: OperationId.Value.ToString("N", CultureInfo.InvariantCulture),
             operationId: OperationId))
          {
             var suffix = finalStatus switch
@@ -215,7 +306,7 @@ public sealed class AuditOperationScope : IAuditOperationScope
 
             var statusText = finalStatus.ToFastString();
             var durationMs = Math.Round(duration.TotalMilliseconds, 3);
-            var message = BuildSummaryMessage(finalStatus, durationMs, childCount);
+            var message = BuildSummaryMessage(finalStatus, durationMs, childCount, failureReason);
 
             SummaryRecord = await _recorder.RecordRawAsync(
                eventCode: OperationName + suffix,
@@ -236,14 +327,14 @@ public sealed class AuditOperationScope : IAuditOperationScope
                      writer.Add("parentOperationId", ParentOperationId.Value.Value);
                   }
 
-                  if (_failureReason is not null)
+                  if (failureReason is not null)
                   {
-                     writer.Add("error", _failureReason);
+                     writer.Add("error", failureReason);
                   }
 
-                  foreach (var entry in _details)
+                  for (var i = 0; i < detailsSnapshot.Length; i++)
                   {
-                     writer.Add("detail_" + entry.Key, entry.Value);
+                     writer.Add("detail_" + detailsSnapshot[i].Key, detailsSnapshot[i].Value);
                   }
                },
                message: message,
@@ -261,12 +352,16 @@ public sealed class AuditOperationScope : IAuditOperationScope
       return summary;
    }
 
-   private string BuildSummaryMessage(AuditOperationStatus status, double durationMs, int childCount)
+   private string BuildSummaryMessage(
+      AuditOperationStatus status,
+      double durationMs,
+      int childCount,
+      string? failureReason)
       => status switch
       {
          AuditOperationStatus.Failed => string.Create(
             CultureInfo.InvariantCulture,
-            $"Operation '{OperationName}' failed after {durationMs:0.##}ms ({childCount} child event(s)): {_failureReason}"),
+            $"Operation '{OperationName}' failed after {durationMs:0.##}ms ({childCount} child event(s)): {failureReason}"),
          AuditOperationStatus.Cancelled => string.Create(
             CultureInfo.InvariantCulture,
             $"Operation '{OperationName}' cancelled after {durationMs:0.##}ms ({childCount} child event(s))"),

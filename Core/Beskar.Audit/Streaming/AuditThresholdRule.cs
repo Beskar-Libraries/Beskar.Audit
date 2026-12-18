@@ -12,6 +12,8 @@ namespace Beskar.Audit.Streaming;
 /// </summary>
 public sealed class AuditThresholdRule : IAuditAnomalyRule
 {
+   private const int MaxTrackedBuckets = 10_000;
+
    private readonly ConcurrentDictionary<string, AuditRuleWindowBucket> _buckets = new(StringComparer.Ordinal);
 
    /// <inheritdoc />
@@ -137,10 +139,23 @@ public sealed class AuditThresholdRule : IAuditAnomalyRule
          return null;
       }
 
-      var bucket = _buckets.GetOrAdd(groupKey, static _ => new AuditRuleWindowBucket());
+      if (!_buckets.TryGetValue(groupKey, out var bucket))
+      {
+         if (_buckets.Count >= MaxTrackedBuckets)
+         {
+            PruneBuckets(nowUtc);
+         }
+
+         bucket = _buckets.GetOrAdd(groupKey, static _ => new AuditRuleWindowBucket());
+      }
 
       using (bucket.Gate.EnterScope())
       {
+         if (nowUtc < bucket.CooldownUntilUtc)
+         {
+            return null;
+         }
+
          var cutoff = nowUtc - Window;
 
          while (bucket.Timestamps.Count > 0 && bucket.Timestamps.Peek() < cutoff)
@@ -150,7 +165,7 @@ public sealed class AuditThresholdRule : IAuditAnomalyRule
 
          bucket.Timestamps.Enqueue(nowUtc);
 
-         if (bucket.Timestamps.Count < Threshold || nowUtc < bucket.CooldownUntilUtc)
+         if (bucket.Timestamps.Count < Threshold)
          {
             return null;
          }
@@ -176,6 +191,53 @@ public sealed class AuditThresholdRule : IAuditAnomalyRule
             Window,
             record,
             summary);
+      }
+   }
+
+   private void PruneBuckets(DateTimeOffset nowUtc)
+   {
+      var cutoff = nowUtc - Window;
+
+      foreach (var entry in _buckets)
+      {
+         var bucket = entry.Value;
+         var canRemove = false;
+
+         using (bucket.Gate.EnterScope())
+         {
+            if (nowUtc >= bucket.CooldownUntilUtc)
+            {
+               while (bucket.Timestamps.Count > 0 && bucket.Timestamps.Peek() < cutoff)
+               {
+                  bucket.Timestamps.Dequeue();
+               }
+
+               canRemove = bucket.Timestamps.Count == 0;
+            }
+         }
+
+         if (canRemove)
+         {
+            _buckets.TryRemove(entry.Key, out _);
+         }
+      }
+
+      if (_buckets.Count >= MaxTrackedBuckets)
+      {
+         var targetRemovals = _buckets.Count - (MaxTrackedBuckets * 3 / 4);
+
+         foreach (var entry in _buckets)
+         {
+            if (targetRemovals <= 0)
+            {
+               break;
+            }
+
+            if (_buckets.TryRemove(entry.Key, out _))
+            {
+               targetRemovals--;
+            }
+         }
       }
    }
 

@@ -21,6 +21,7 @@ public static class AuditReaderPaging
       ArgumentNullException.ThrowIfNull(query);
 
       var requested = query.Limit <= 0 ? 50 : query.Limit;
+      var probeLimit = requested == int.MaxValue ? int.MaxValue : requested + 1;
 
       var probeQuery = new AuditQuery
       {
@@ -39,10 +40,10 @@ public static class AuditReaderPaging
          SortDirection = query.SortDirection,
          Offset = query.Cursor.HasValue ? 0 : query.Offset,
          Cursor = query.Cursor,
-         Limit = requested + 1
+         Limit = probeLimit
       };
 
-      var items = new List<AuditRecord>(requested);
+      var items = new List<AuditRecord>(Math.Min(requested, 1024));
       var hasMore = false;
 
       await foreach (var record in reader.QueryAsync(probeQuery, ct).ConfigureAwait(false))
@@ -54,6 +55,7 @@ public static class AuditReaderPaging
          else
          {
             hasMore = true;
+            break;
          }
       }
 

@@ -17,10 +17,11 @@ public sealed class AuditingAuditReader(
 {
    private const string QueriedEventCode = "audit.log.queried";
 
+   private static readonly AsyncLocal<bool> Suppress = new();
+
    private readonly IAuditReader _inner = inner ?? throw new ArgumentNullException(nameof(inner));
    private readonly IAuditRecorder _recorder = recorder ?? throw new ArgumentNullException(nameof(recorder));
    private readonly Func<string?>? _actorResolver = actorResolver;
-   private readonly AsyncLocal<bool> _suppress = new();
 
    /// <inheritdoc />
    public async IAsyncEnumerable<AuditRecord> QueryAsync(
@@ -47,11 +48,12 @@ public sealed class AuditingAuditReader(
    }
 
    /// <inheritdoc />
-   public ValueTask<long> CountAsync(AuditQuery query, CancellationToken ct = default)
+   public async ValueTask<long> CountAsync(AuditQuery query, CancellationToken ct = default)
    {
       ArgumentNullException.ThrowIfNull(query);
 
-      return _inner.CountAsync(query, ct);
+      await RecordReadAccessAsync(query, ct).ConfigureAwait(false);
+      return await _inner.CountAsync(query, ct).ConfigureAwait(false);
    }
 
    /// <inheritdoc />
@@ -60,12 +62,12 @@ public sealed class AuditingAuditReader(
 
    private async ValueTask RecordReadAccessAsync(AuditQuery query, CancellationToken ct)
    {
-      if (_suppress.Value)
+      if (Suppress.Value)
       {
          return;
       }
 
-      _suppress.Value = true;
+      Suppress.Value = true;
 
       try
       {
@@ -82,8 +84,25 @@ public sealed class AuditingAuditReader(
                writer.Add("filterScopeId", query.ScopeId);
                writer.Add("filterActorId", query.ActorId);
                writer.Add("filterTargetId", query.TargetId);
+               writer.Add("filterSubjectId", query.SubjectId);
                writer.Add("filterCategory", query.Category);
+               writer.Add("hasSearchText", !string.IsNullOrEmpty(query.SearchText));
                writer.Add("limit", query.Limit);
+
+               if (query.FromUtc.HasValue)
+               {
+                  writer.Add("filterFromUtc", query.FromUtc.Value);
+               }
+
+               if (query.ToUtc.HasValue)
+               {
+                  writer.Add("filterToUtc", query.ToUtc.Value);
+               }
+
+               if (query.EventCodes is { Count: > 0 })
+               {
+                  writer.Add("filterEventCodeCount", query.EventCodes.Count);
+               }
             },
             severity: AuditSeverity.Notice,
             category: "audit",
@@ -91,7 +110,7 @@ public sealed class AuditingAuditReader(
       }
       finally
       {
-         _suppress.Value = false;
+         Suppress.Value = false;
       }
    }
 }
