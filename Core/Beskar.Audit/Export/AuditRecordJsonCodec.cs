@@ -4,6 +4,8 @@ using System.Text.Json;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Models;
 using Beskar.Audit.Contracts.Primitives;
+using Beskar.Audit.Recording;
+using Beskar.Memory.Pools;
 
 namespace Beskar.Audit.Export;
 
@@ -12,16 +14,26 @@ namespace Beskar.Audit.Export;
 /// </summary>
 public static class AuditRecordJsonCodec
 {
+   private static readonly DisposableObjectPool<AuditJsonBufferState> WriterPool = new(
+      new ObjectPoolOptions<AuditJsonBufferState>
+      {
+         FactoryFunc = static () => new AuditJsonBufferState(),
+         ReturnFunc = static state => state.TryReset(),
+         MaxSize = 128
+      });
+
    /// <summary>Writes a newline-terminated UTF-8 JSON line for <paramref name="record"/> into <paramref name="destination"/>.</summary>
    public static void WriteLine(IBufferWriter<byte> destination, AuditRecord record)
    {
       ArgumentNullException.ThrowIfNull(destination);
       ArgumentNullException.ThrowIfNull(record);
 
-      using (var writer = new Utf8JsonWriter(destination))
+      using (var rental = WriterPool.Rent())
       {
-         WriteObject(writer, record);
-         writer.Flush();
+         var state = rental.Value;
+         state.Writer.Reset(destination);
+         WriteObject(state.Writer, record);
+         state.Writer.Flush();
       }
 
       var newline = destination.GetSpan(1);
@@ -34,9 +46,17 @@ public static class AuditRecordJsonCodec
    {
       ArgumentNullException.ThrowIfNull(record);
 
-      var buffer = new ArrayBufferWriter<byte>(384);
-      WriteLine(buffer, record);
-      return buffer.WrittenSpan.ToArray();
+      using var rental = WriterPool.Rent();
+      var state = rental.Value;
+
+      WriteObject(state.Writer, record);
+      state.Writer.Flush();
+
+      var newline = state.Buffer.GetSpan(1);
+      newline[0] = (byte)'\n';
+      state.Buffer.Advance(1);
+
+      return state.Buffer.WrittenSpan.ToArray();
    }
 
    /// <summary>Deserializes a UTF-8 NDJSON line into an <see cref="AuditRecord"/> without reflection.</summary>

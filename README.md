@@ -24,6 +24,8 @@
    <a href="#examples">Examples</a>
    ·
    <a href="#documentation">Documentation</a>
+   ·
+   <a href="#performance-benchmarks">Performance</a>
 </p>
 <br/>
 
@@ -42,6 +44,7 @@ Main reasons for why you should consider using `Beskar.Audit` for your next **Au
 
 - Made with passion and love for the craft.
 - Built for modern **`.NET 11`** using `C#` and designed to be highly performant, low-allocation, NativeAOT-compatible, and easy to use.
+- **Extreme Performance**: Up to **2.0M** source-generated events/s single-threaded, **6.3M** lock-free sharded hash-chained records/s, **52.9M** localized messages/s, **~971K** signed MQTT records/s over TCP QoS 1, and **0 B** allocations for NDJSON line writes and MQTT HMAC-SHA256 signing/verification.
 - **Roslyn Incremental Source Generator**: Compile-time `[AuditEvent]` and `[AuditDiff]` code generation producing zero-reflection UTF-8 JSON serializers, strongly-typed scope facades, and localized formatters.
 - **Cryptographic Tamper Evidence**: Per-scope SHA-256 hash chains with HMAC-SHA256 and ECDSA P-256 signed checkpoints plus O(delta) verification.
 - **Privacy & GDPR Crypto-Shredding**: Declarative `[AuditRedact]`, `[AuditHash]`, `[AuditIgnore]`, and `[AuditPersonalData]` backed by AES-256-GCM per-subject DEKs (with optional Master KEK wrapping) for instant GDPR erasure without breaking hash chains.
@@ -315,6 +318,53 @@ You can find detailed documentation for `Beskar.Audit` [here](https://github.com
   - [MQTT (`Beskar.Mqtt`)](https://github.com/Beskar-Libraries/Beskar.Audit/blob/master/Documentation/Adapters/Mqtt.md)
 
 Or you can find examples directly [here](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples).
+
+---
+
+## Performance Benchmarks
+
+Engineered from the ground up for maximum throughput and minimum allocation overhead.
+
+> [!NOTE]
+> **Computer Specs:**<br/>
+> CPU: AMD Ryzen 9 9950X3D2 (16 cores / 32 threads),
+> Memory: 64 GB DDR5,
+> Runtime: `.NET 11.0.0` (`X64 RyuJIT x86-64-v4`)
+>
+> **Method:** BenchmarkDotNet `ShortRun` (`[MemoryDiagnoser]`), local loopback / SQLite WAL / Docker PostgreSQL 17.<br/>
+> **Note:** Benchmarks are subject to change as the library evolves. Reproduce via [`Benchmarks/`](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Benchmarks).
+
+### Core & Sinks
+
+| Operation | Mean | Effective Rate | Allocated |
+| :--- | ---: | :--- | ---: |
+| **Localized Message Formatting** (`en` / `de`) | 18.9 ns / 21.6 ns | **52.9M / 46.2M msg/s** | 120 B / 128 B |
+| **SHA-256 Record Hash** (`Sha256AuditHasher`) | 295.7 ns | **3.38M hashes/s** | 152 B |
+| **NDJSON Line Write** (`AuditRecordJsonCodec.WriteLine`) | 477.5 ns | **2.09M lines/s** | **0 B** |
+| **Record Event — Plain** (source-generated, 1 thread) | 499.6 ns | **2.00M events/s** | 776 B |
+| **Record Auto-Diff** (`[AuditDiff]` `RecordDiffAsync`) | 683.3 ns | **1.46M diffs/s** | 728 B |
+| **Record Event — SHA-256 Hash-Chained** (`InRecorder`) | 1.02 µs | **978K events/s** | 1.21 KB |
+| **Record Event — AES-256-GCM Crypto-Shredded + Chained** | 1.94 µs | **516K events/s** | 1.51 KB |
+| **Hash-Chain Verification** (1,000 records + checkpoint) | 923.3 µs | **1.08M rec/s** | 152.4 KB |
+| **Compliance Export** (1,000 records: CEF:0 / NDJSON / CSV) | 133.9 µs / 229.1 µs / 502.1 µs | **7.47M / 4.36M / 1.99M rec/s** | 625 / 141 / 289 KB |
+| **Buffered Sink** (1,000-record batch + flush) | 86.6 µs | **11.5M rec/s** | 4.17 KB |
+| **Sharded Buffered Sink + Lock-Free Hash Chain** (1,000 batch) | 158.0 µs | **6.33M rec/s** | 405.0 KB |
+| **Rolling NDJSON File Sink** (1,000-record batch to disk) | 2.06 ms | **485K rec/s** | 136.7 KB |
+
+### Adapters (MQTT, Entity Framework Core & PostgreSQL)
+
+| Adapter / Operation | Mean | Effective Rate | Allocated |
+| :--- | ---: | :--- | ---: |
+| **MQTT HMAC-SHA256** (sign / verify) | 361.6 ns / 490.2 ns | **2.77M / 2.04M ops/s** | **0 B** |
+| **MQTT Wire Serialize** (single / 100-record NDJSON batch) | 290.8 ns / 27.7 µs | **3.44M / 3.60M rec/s** | 496 B / 46.9 KB |
+| **MQTT Publish** (100-rec NDJSON batch, TCP + QoS 1 + HMAC) | 103.0 µs | **971K rec/s** | 57.8 KB |
+| **MQTT Broker Ingestion** (100-rec `MqttServerAuditBridge`, HMAC) | 121.9 µs | **821K rec/s** | 120.0 KB |
+| **MQTT End-to-End Pub/Sub** (100-rec client -> broker -> receiver) | 140.4 µs | **712K rec/s** | 177.5 KB |
+| **EF Core Subject DEK Lookup** (Master-KEK wrapped, SQLite) | 7.95 ns | **125.8M lookups/s** | 24 B |
+| **EF Core Keyset Page** (50 rows, SQLite WAL) | 273.6 µs | **3.65K pages/s** | 158.1 KB |
+| **EF Core Batch Insert** (250 rows, SQLite WAL) | 10.09 ms | **24.8K rows/s** | 5.71 MB |
+| **PostgreSQL Keyset Page** (50 rows, partitioned PG 17) | 779.4 µs | **1.28K pages/s** | 65.3 KB |
+| **PostgreSQL Binary `COPY`** (1,000 rows, Docker PG 17) | 48.73 ms | **20.5K rows/s** *(~190K marginal)* | 353.9 KB (`0 Gen0`) |
 
 ---
 

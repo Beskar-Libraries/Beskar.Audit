@@ -141,7 +141,8 @@ public sealed class MqttAuditSink : IAuditSink, IDisposable
       ReadOnlyMemory<byte> topicUtf8,
       byte[] payloadBytes)
    {
-      var options = new PublishOptions
+      var propertyCapacity = _options.IncludeMetadataUserProperties || _hmacKey is not null ? 256 : -1;
+      var options = new PublishOptions(propertyCapacity)
       {
          TopicUtf8Bytes = topicUtf8,
          Payload = new ReadOnlySequence<byte>(payloadBytes),
@@ -189,7 +190,8 @@ public sealed class MqttAuditSink : IAuditSink, IDisposable
 
    private PublishOptions BuildBatchPublishOptions(int recordCount, byte[] payloadBytes)
    {
-      var options = new PublishOptions
+      var propertyCapacity = _options.IncludeMetadataUserProperties || _hmacKey is not null ? 256 : -1;
+      var options = new PublishOptions(propertyCapacity)
       {
          TopicUtf8Bytes = _options.TopicConvention.BatchTopicUtf8,
          Payload = new ReadOnlySequence<byte>(payloadBytes),

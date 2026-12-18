@@ -4,6 +4,7 @@ using System.Text.Json;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Models;
 using Beskar.Audit.Contracts.Primitives;
+using Beskar.Memory.Pools;
 
 namespace Beskar.Audit.Mqtt.Serialization;
 
@@ -13,15 +14,26 @@ namespace Beskar.Audit.Mqtt.Serialization;
 /// </summary>
 public static class AuditMqttWireCodec
 {
+   private static readonly DisposableObjectPool<AuditMqttJsonBufferState> WriterPool = new(
+      new ObjectPoolOptions<AuditMqttJsonBufferState>
+      {
+         FactoryFunc = static () => new AuditMqttJsonBufferState(),
+         ReturnFunc = static state => state.TryReset(),
+         MaxSize = 128
+      });
+
    /// <summary>Writes a compact UTF-8 JSON representation of <paramref name="record"/> into <paramref name="destination"/>.</summary>
    public static void WriteRecord(IBufferWriter<byte> destination, AuditRecord record)
    {
       ArgumentNullException.ThrowIfNull(destination);
       ArgumentNullException.ThrowIfNull(record);
 
-      using var writer = new Utf8JsonWriter(destination);
-      WriteObject(writer, record);
-      writer.Flush();
+      using var rental = WriterPool.Rent();
+      var state = rental.Value;
+
+      state.Writer.Reset(destination);
+      WriteObject(state.Writer, record);
+      state.Writer.Flush();
    }
 
    /// <summary>Serializes a single <see cref="AuditRecord"/> into UTF-8 JSON bytes.</summary>
@@ -29,10 +41,13 @@ public static class AuditMqttWireCodec
    {
       ArgumentNullException.ThrowIfNull(record);
 
-      var buffer = new ArrayBufferWriter<byte>(384);
-      WriteRecord(buffer, record);
+      using var rental = WriterPool.Rent();
+      var state = rental.Value;
 
-      return buffer.WrittenSpan.ToArray();
+      WriteObject(state.Writer, record);
+      state.Writer.Flush();
+
+      return state.Buffer.WrittenSpan.ToArray();
    }
 
    /// <summary>Writes <paramref name="records"/> as newline-delimited UTF-8 JSON (NDJSON) into <paramref name="destination"/>.</summary>
@@ -41,9 +56,19 @@ public static class AuditMqttWireCodec
       ArgumentNullException.ThrowIfNull(destination);
       ArgumentNullException.ThrowIfNull(records);
 
+      if (records.Count == 0)
+      {
+         return;
+      }
+
+      using var rental = WriterPool.Rent();
+      var state = rental.Value;
+
       for (var i = 0; i < records.Count; i++)
       {
-         WriteRecord(destination, records[i]);
+         state.Writer.Reset(destination);
+         WriteObject(state.Writer, records[i]);
+         state.Writer.Flush();
 
          var newline = destination.GetSpan(1);
          newline[0] = (byte)'\n';
@@ -61,9 +86,24 @@ public static class AuditMqttWireCodec
          return [];
       }
 
-      var initialCapacity = Math.Min(records.Count * 256, 64 * 1024);
-      var buffer = new ArrayBufferWriter<byte>(initialCapacity);
-      WriteBatch(buffer, records);
+      using var rental = WriterPool.Rent();
+      var state = rental.Value;
+      var buffer = state.Buffer;
+
+      for (var i = 0; i < records.Count; i++)
+      {
+         if (i > 0)
+         {
+            state.Writer.Reset(buffer);
+         }
+
+         WriteObject(state.Writer, records[i]);
+         state.Writer.Flush();
+
+         var newline = buffer.GetSpan(1);
+         newline[0] = (byte)'\n';
+         buffer.Advance(1);
+      }
 
       return buffer.WrittenSpan.ToArray();
    }
