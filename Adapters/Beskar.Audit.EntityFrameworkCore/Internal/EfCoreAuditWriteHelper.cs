@@ -17,7 +17,26 @@ internal static class EfCoreAuditWriteHelper
       IAuditHasher? hasher,
       CancellationToken ct)
    {
+      var staged = await StageRecordWithTrackingAsync(
+         db,
+         record,
+         enableTransactionalHashChain,
+         enableOutbox,
+         hasher,
+         ct).ConfigureAwait(false);
+
+      return staged.Record;
+   }
+
+   public static EfCoreStagedAuditItem StageRecordWithTracking(
+      DbContext db,
+      AuditRecord record,
+      bool enableTransactionalHashChain,
+      bool enableOutbox,
+      IAuditHasher? hasher)
+   {
       var effective = record;
+      EfCoreScopeHeadSnapshot? headSnapshot = null;
 
       if (enableTransactionalHashChain && record.Hash.IsEmpty)
       {
@@ -30,6 +49,61 @@ internal static class EfCoreAuditWriteHelper
          var scopeKey = record.ScopeKey.ToString();
          var heads = db.Set<AuditScopeHeadEntity>();
          var head = FindLocalHead(heads, scopeKey);
+         var wasAdded = false;
+
+         if (head is null)
+         {
+            head = heads.FirstOrDefault(h => h.ScopeKey == scopeKey);
+
+            if (head is null)
+            {
+               head = CreateInitialHead(scopeKey, record);
+               heads.Add(head);
+               wasAdded = true;
+            }
+         }
+
+         headSnapshot = CaptureHeadSnapshot(db, head, wasAdded);
+         effective = StampRecordWithHead(record, head, hasher);
+      }
+
+      var entryEntity = AuditEntryEntity.FromRecord(effective);
+      db.Set<AuditEntryEntity>().Add(entryEntity);
+
+      AuditOutboxEntity? outboxEntity = null;
+
+      if (enableOutbox)
+      {
+         outboxEntity = CreateOutboxEntity(effective);
+         db.Set<AuditOutboxEntity>().Add(outboxEntity);
+      }
+
+      return new EfCoreStagedAuditItem(effective, entryEntity, outboxEntity, headSnapshot);
+   }
+
+   public static async ValueTask<EfCoreStagedAuditItem> StageRecordWithTrackingAsync(
+      DbContext db,
+      AuditRecord record,
+      bool enableTransactionalHashChain,
+      bool enableOutbox,
+      IAuditHasher? hasher,
+      CancellationToken ct)
+   {
+      var effective = record;
+      EfCoreScopeHeadSnapshot? headSnapshot = null;
+
+      if (enableTransactionalHashChain && record.Hash.IsEmpty)
+      {
+         if (hasher is null)
+         {
+            throw new InvalidOperationException(
+               "EnableTransactionalHashChain requires a non-null IAuditHasher instance.");
+         }
+
+         var scopeKey = record.ScopeKey.ToString();
+         var heads = db.Set<AuditScopeHeadEntity>();
+         var head = FindLocalHead(heads, scopeKey);
+         var wasAdded = false;
 
          if (head is null)
          {
@@ -37,32 +111,28 @@ internal static class EfCoreAuditWriteHelper
 
             if (head is null)
             {
-               head = new AuditScopeHeadEntity
-               {
-                  ScopeKey = scopeKey,
-                  ScopeType = record.ScopeType,
-                  ScopeId = record.ScopeId,
-                  LastSequence = 0,
-                  LastHash = AuditHash.Genesis.Value,
-                  UpdatedAtUtcTicks = record.OccurredAtUtc.UtcTicks,
-                  Version = 0
-               };
-
+               head = CreateInitialHead(scopeKey, record);
                heads.Add(head);
+               wasAdded = true;
             }
          }
 
+         headSnapshot = CaptureHeadSnapshot(db, head, wasAdded);
          effective = StampRecordWithHead(record, head, hasher);
       }
 
-      db.Set<AuditEntryEntity>().Add(AuditEntryEntity.FromRecord(effective));
+      var entryEntity = AuditEntryEntity.FromRecord(effective);
+      db.Set<AuditEntryEntity>().Add(entryEntity);
+
+      AuditOutboxEntity? outboxEntity = null;
 
       if (enableOutbox)
       {
-         db.Set<AuditOutboxEntity>().Add(CreateOutboxEntity(effective));
+         outboxEntity = CreateOutboxEntity(effective);
+         db.Set<AuditOutboxEntity>().Add(outboxEntity);
       }
 
-      return effective;
+      return new EfCoreStagedAuditItem(effective, entryEntity, outboxEntity, headSnapshot);
    }
 
    public static AuditRecord StampRecordWithHead(
@@ -100,6 +170,34 @@ internal static class EfCoreAuditWriteHelper
          AttemptCount = 0,
          DeadLettered = false
       };
+   }
+
+   private static AuditScopeHeadEntity CreateInitialHead(string scopeKey, AuditRecord record)
+   {
+      return new AuditScopeHeadEntity
+      {
+         ScopeKey = scopeKey,
+         ScopeType = record.ScopeType,
+         ScopeId = record.ScopeId,
+         LastSequence = 0,
+         LastHash = AuditHash.Genesis.Value,
+         UpdatedAtUtcTicks = record.OccurredAtUtc.UtcTicks,
+         Version = 0
+      };
+   }
+
+   private static EfCoreScopeHeadSnapshot CaptureHeadSnapshot(DbContext db, AuditScopeHeadEntity head, bool wasAdded)
+   {
+      var state = wasAdded ? EntityState.Added : db.Entry(head).State;
+
+      return new EfCoreScopeHeadSnapshot(
+         head,
+         wasAdded,
+         head.LastSequence,
+         head.LastHash,
+         head.UpdatedAtUtcTicks,
+         head.Version,
+         state);
    }
 
    private static AuditScopeHeadEntity? FindLocalHead(DbSet<AuditScopeHeadEntity> heads, string scopeKey)

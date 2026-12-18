@@ -60,7 +60,9 @@ public sealed class AuditCheckpointEntity
    public AuditCheckpoint ToCheckpoint()
    {
       var scopeType = string.IsNullOrEmpty(ScopeType) ? null : ScopeType;
-      var scopeId = string.Equals(ScopeId, AuditScopeKey.GlobalCanonicalValue, StringComparison.Ordinal) ? null : ScopeId;
+      var scopeId = scopeType is null && string.Equals(ScopeId, AuditScopeKey.GlobalCanonicalValue, StringComparison.Ordinal)
+         ? null
+         : ScopeId;
       var hash = AuditHash.TryParse(HeadHash, CultureInfo.InvariantCulture, out var parsedHash) ? parsedHash : AuditHash.Empty;
       var algorithm = AuditCheckpointAlgorithm.TryFastParseCase(Algorithm, out var parsedAlg)
          ? parsedAlg

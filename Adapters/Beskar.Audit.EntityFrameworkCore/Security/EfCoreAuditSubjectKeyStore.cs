@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using Beskar.Audit.Contracts.Interfaces;
@@ -20,11 +19,16 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
    private const int TagSizeBytes = 16;
    private const int HeaderSizeBytes = NonceSizeBytes + TagSizeBytes;
    private const int StackAadThreshold = 256;
+   private const int MaxCacheEntries = 4096;
+
+   /// <summary>Default in-memory DEK cache lifetime before revalidating shredding status against the database.</summary>
+   public static readonly TimeSpan DefaultCacheTtl = TimeSpan.FromMinutes(1);
 
    private readonly Func<IDbContextFactory<TContext>> _factoryProvider;
    private readonly TimeProvider _timeProvider;
+   private readonly TimeSpan _cacheTtl;
    private readonly byte[]? _masterKek;
-   private readonly ConcurrentDictionary<string, byte[]> _cache = new(StringComparer.Ordinal);
+   private readonly Dictionary<string, EfCoreCachedSubjectKey> _cache = new(StringComparer.Ordinal);
    private readonly Lock _lock = new();
 
    private IDbContextFactory<TContext>? _resolvedFactory;
@@ -37,11 +41,13 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
    public EfCoreAuditSubjectKeyStore(
       IDbContextFactory<TContext> dbFactory,
       ReadOnlySpan<byte> masterKek32 = default,
-      TimeProvider? timeProvider = null)
+      TimeProvider? timeProvider = null,
+      TimeSpan? cacheTtl = null)
       : this(
          () => dbFactory ?? throw new ArgumentNullException(nameof(dbFactory)),
          masterKek32,
-         timeProvider)
+         timeProvider,
+         cacheTtl)
    {
       ArgumentNullException.ThrowIfNull(dbFactory);
       _resolvedFactory = dbFactory;
@@ -50,7 +56,8 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
    internal EfCoreAuditSubjectKeyStore(
       Func<IDbContextFactory<TContext>> dbFactoryProvider,
       ReadOnlySpan<byte> masterKek32 = default,
-      TimeProvider? timeProvider = null)
+      TimeProvider? timeProvider = null,
+      TimeSpan? cacheTtl = null)
    {
       ArgumentNullException.ThrowIfNull(dbFactoryProvider);
 
@@ -64,8 +71,14 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
          _masterKek = masterKek32.ToArray();
       }
 
+      if (cacheTtl.HasValue && cacheTtl.Value < TimeSpan.Zero)
+      {
+         throw new ArgumentOutOfRangeException(nameof(cacheTtl), "Cache TTL cannot be negative.");
+      }
+
       _factoryProvider = dbFactoryProvider;
       _timeProvider = timeProvider ?? TimeProvider.System;
+      _cacheTtl = cacheTtl ?? DefaultCacheTtl;
    }
 
    /// <inheritdoc />
@@ -74,18 +87,15 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
       ObjectDisposedException.ThrowIf(_disposed, this);
       ArgumentException.ThrowIfNullOrWhiteSpace(subjectId);
 
-      if (_cache.TryGetValue(subjectId, out var cached))
-      {
-         return cached;
-      }
-
       using (_lock.EnterScope())
       {
          ObjectDisposedException.ThrowIf(_disposed, this);
 
-         if (_cache.TryGetValue(subjectId, out cached))
+         var now = _timeProvider.GetUtcNow();
+
+         if (TryGetCachedKeyLocked(subjectId, now, out var cachedCopy))
          {
-            return cached;
+            return cachedCopy;
          }
 
          using var db = CreateDbContext();
@@ -96,7 +106,7 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
 
          if (existing is not null)
          {
-            return UnwrapAndCacheExisting(subjectId, existing);
+            return UnwrapAndCacheExistingLocked(subjectId, existing, now);
          }
 
          var dek = RandomNumberGenerator.GetBytes(KeySizeBytes);
@@ -106,17 +116,16 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
          {
             SubjectId = subjectId,
             KeyBytes = stored,
-            CreatedAtUtcTicks = _timeProvider.GetUtcNow().UtcTicks
+            CreatedAtUtcTicks = now.UtcTicks
          });
 
          try
          {
             db.SaveChanges();
-            _cache[subjectId] = dek;
 
-            return dek;
+            return CacheAndCloneLocked(subjectId, dek, now);
          }
-         catch (DbUpdateException)
+         catch (DbUpdateException ex)
          {
             CryptographicOperations.ZeroMemory(dek);
 
@@ -125,9 +134,9 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
             var racingEntity = retryDb.Set<AuditSubjectKeyEntity>()
                .AsNoTracking()
                .FirstOrDefault(k => k.SubjectId == subjectId)
-               ?? throw new InvalidOperationException($"Failed to persist or reload key for subject '{subjectId}'.");
+               ?? throw new InvalidOperationException($"Failed to persist or reload key for subject '{subjectId}'.", ex);
 
-            return UnwrapAndCacheExisting(subjectId, racingEntity);
+            return UnwrapAndCacheExistingLocked(subjectId, racingEntity, now);
          }
       }
    }
@@ -142,26 +151,32 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
          return null;
       }
 
-      if (_cache.TryGetValue(subjectId, out var cached))
+      using (_lock.EnterScope())
       {
-         return cached;
+         ObjectDisposedException.ThrowIf(_disposed, this);
+
+         var now = _timeProvider.GetUtcNow();
+
+         if (TryGetCachedKeyLocked(subjectId, now, out var cachedCopy))
+         {
+            return cachedCopy;
+         }
+
+         using var db = CreateDbContext();
+
+         var existing = db.Set<AuditSubjectKeyEntity>()
+            .AsNoTracking()
+            .FirstOrDefault(k => k.SubjectId == subjectId);
+
+         if (existing is null || existing.ShreddedAtUtcTicks.HasValue || existing.KeyBytes is null)
+         {
+            return null;
+         }
+
+         var unwrapped = UnwrapKey(subjectId, existing.KeyBytes);
+
+         return CacheAndCloneLocked(subjectId, unwrapped, now);
       }
-
-      using var db = CreateDbContext();
-
-      var existing = db.Set<AuditSubjectKeyEntity>()
-         .AsNoTracking()
-         .FirstOrDefault(k => k.SubjectId == subjectId);
-
-      if (existing is null || existing.ShreddedAtUtcTicks.HasValue || existing.KeyBytes is null)
-      {
-         return null;
-      }
-
-      var unwrapped = UnwrapKey(subjectId, existing.KeyBytes);
-      _cache[subjectId] = unwrapped;
-
-      return unwrapped;
    }
 
    /// <inheritdoc />
@@ -178,17 +193,40 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
       {
          ObjectDisposedException.ThrowIf(_disposed, this);
 
-         if (_cache.TryRemove(subjectId, out var cached))
+         if (_cache.Remove(subjectId, out var cached))
          {
-            CryptographicOperations.ZeroMemory(cached);
+            CryptographicOperations.ZeroMemory(cached.Key);
          }
+
+         var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
 
          using var db = CreateDbContext();
 
          var entity = db.Set<AuditSubjectKeyEntity>()
             .FirstOrDefault(k => k.SubjectId == subjectId);
 
-         if (entity is null || entity.ShreddedAtUtcTicks.HasValue)
+         if (entity is null)
+         {
+            db.Set<AuditSubjectKeyEntity>().Add(new AuditSubjectKeyEntity
+            {
+               SubjectId = subjectId,
+               KeyBytes = null,
+               CreatedAtUtcTicks = nowTicks,
+               ShreddedAtUtcTicks = nowTicks
+            });
+
+            try
+            {
+               db.SaveChanges();
+               return false;
+            }
+            catch (DbUpdateException)
+            {
+               return ShredExistingAfterRace(subjectId, nowTicks);
+            }
+         }
+
+         if (entity.ShreddedAtUtcTicks.HasValue)
          {
             return false;
          }
@@ -199,7 +237,7 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
          }
 
          entity.KeyBytes = null;
-         entity.ShreddedAtUtcTicks = _timeProvider.GetUtcNow().UtcTicks;
+         entity.ShreddedAtUtcTicks = nowTicks;
 
          db.SaveChanges();
 
@@ -219,9 +257,9 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
 
          _disposed = true;
 
-         foreach (var key in _cache.Values)
+         foreach (var entry in _cache.Values)
          {
-            CryptographicOperations.ZeroMemory(key);
+            CryptographicOperations.ZeroMemory(entry.Key);
          }
 
          _cache.Clear();
@@ -233,13 +271,117 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
       }
    }
 
+   private bool ShredExistingAfterRace(string subjectId, long nowTicks)
+   {
+      using var retryDb = CreateDbContext();
+
+      var racingEntity = retryDb.Set<AuditSubjectKeyEntity>()
+         .FirstOrDefault(k => k.SubjectId == subjectId);
+
+      if (racingEntity is null || racingEntity.ShreddedAtUtcTicks.HasValue)
+      {
+         return false;
+      }
+
+      if (racingEntity.KeyBytes is not null)
+      {
+         CryptographicOperations.ZeroMemory(racingEntity.KeyBytes);
+      }
+
+      racingEntity.KeyBytes = null;
+      racingEntity.ShreddedAtUtcTicks = nowTicks;
+
+      retryDb.SaveChanges();
+
+      return true;
+   }
+
    private TContext CreateDbContext()
    {
       var factory = _resolvedFactory ??= _factoryProvider();
       return factory.CreateDbContext();
    }
 
-   private byte[] UnwrapAndCacheExisting(string subjectId, AuditSubjectKeyEntity entity)
+   private bool TryGetCachedKeyLocked(string subjectId, DateTimeOffset now, out byte[] copy)
+   {
+      if (_cache.TryGetValue(subjectId, out var entry))
+      {
+         if (now < entry.ExpiresAtUtc)
+         {
+            copy = [.. entry.Key];
+            return true;
+         }
+
+         _cache.Remove(subjectId);
+         CryptographicOperations.ZeroMemory(entry.Key);
+      }
+
+      copy = [];
+      return false;
+   }
+
+   private byte[] CacheAndCloneLocked(string subjectId, byte[] dek, DateTimeOffset now)
+   {
+      if (_cacheTtl <= TimeSpan.Zero)
+      {
+         return dek;
+      }
+
+      if (_cache.Remove(subjectId, out var existing))
+      {
+         CryptographicOperations.ZeroMemory(existing.Key);
+      }
+
+      if (_cache.Count >= MaxCacheEntries)
+      {
+         PruneCacheLocked(now);
+      }
+
+      var expiresAtUtc = now.UtcTicks > DateTimeOffset.MaxValue.UtcTicks - _cacheTtl.Ticks
+         ? DateTimeOffset.MaxValue
+         : now + _cacheTtl;
+
+      _cache[subjectId] = new EfCoreCachedSubjectKey(dek, expiresAtUtc);
+
+      return [.. dek];
+   }
+
+   private void PruneCacheLocked(DateTimeOffset now)
+   {
+      List<string>? expiredKeys = null;
+
+      foreach (var pair in _cache)
+      {
+         if (now >= pair.Value.ExpiresAtUtc)
+         {
+            expiredKeys ??= [];
+            expiredKeys.Add(pair.Key);
+         }
+      }
+
+      if (expiredKeys is not null)
+      {
+         for (var i = 0; i < expiredKeys.Count; i++)
+         {
+            if (_cache.Remove(expiredKeys[i], out var expired))
+            {
+               CryptographicOperations.ZeroMemory(expired.Key);
+            }
+         }
+      }
+
+      if (_cache.Count >= MaxCacheEntries)
+      {
+         foreach (var entry in _cache.Values)
+         {
+            CryptographicOperations.ZeroMemory(entry.Key);
+         }
+
+         _cache.Clear();
+      }
+   }
+
+   private byte[] UnwrapAndCacheExistingLocked(string subjectId, AuditSubjectKeyEntity entity, DateTimeOffset now)
    {
       if (entity.ShreddedAtUtcTicks.HasValue || entity.KeyBytes is null)
       {
@@ -247,9 +389,8 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
       }
 
       var unwrapped = UnwrapKey(subjectId, entity.KeyBytes);
-      _cache[subjectId] = unwrapped;
 
-      return unwrapped;
+      return CacheAndCloneLocked(subjectId, unwrapped, now);
    }
 
    private byte[] WrapKey(string subjectId, ReadOnlySpan<byte> dek)
@@ -285,10 +426,15 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
    {
       if (_masterKek is null)
       {
+         if (stored.Length != KeySizeBytes)
+         {
+            throw new CryptographicException($"Stored key payload for subject '{subjectId}' has invalid length.");
+         }
+
          return stored.ToArray();
       }
 
-      if (stored.Length <= HeaderSizeBytes)
+      if (stored.Length != HeaderSizeBytes + KeySizeBytes)
       {
          throw new CryptographicException($"Stored key payload for subject '{subjectId}' is truncated or corrupted.");
       }

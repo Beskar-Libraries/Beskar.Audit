@@ -189,11 +189,13 @@ public sealed class EfCoreReaderTests
       await Assert.That(latestCp!.UpToSequence).IsEqualTo(new AuditSequenceNumber(4));
       await Assert.That(await reader.CreateAndStoreCheckpointAsync(new AuditScopeKey("guild", "empty"), signer)).IsNull();
 
-      var noHasherReader = new EfCoreAuditReader<TestAuditDbContext>(factory, hasher: null, clock);
-      await Assert.That(async () => await noHasherReader.CreateAndStoreCheckpointAsync(scope, signer))
-         .Throws<InvalidOperationException>();
-      await Assert.That(async () => await noHasherReader.VerifyRangeFromCheckpointAsync(cp1, signer))
-         .Throws<InvalidOperationException>();
+      var defaultHasherReader = new EfCoreAuditReader<TestAuditDbContext>(factory, hasher: null, clock);
+      var defaultCp = await defaultHasherReader.CreateAndStoreCheckpointAsync(scope, signer);
+      await Assert.That(defaultCp).IsNotNull();
+
+      var defaultDeltaVerify = await defaultHasherReader.VerifyRangeFromCheckpointAsync(cp1, signer);
+      await Assert.That(defaultDeltaVerify.IsValid).IsTrue();
+      await Assert.That(defaultDeltaVerify.VerifiedCount).IsEqualTo(1);
    }
 
    [Test]
@@ -222,15 +224,15 @@ public sealed class EfCoreReaderTests
 
       var inMemFactory = new DelegateDbContextFactory<TestAuditDbContext>(() => new TestAuditDbContext(inMemOptions));
 
-      var seedRecords = new[]
-      {
+      AuditRecord[] seedRecords =
+      [
          TestRecordFactory.Create(t0, eventCode: "ev.expire.info", category: "general", severity: AuditSeverity.Info, scopeType: "guild", scopeId: "g-1"),
          TestRecordFactory.Create(t0, eventCode: "ev.keep.security", category: "general", severity: AuditSeverity.Security, scopeType: "guild", scopeId: "g-1"),
          TestRecordFactory.Create(t0, eventCode: "ev.keep.billing", category: "billing", severity: AuditSeverity.Info, scopeType: "guild", scopeId: "g-1"),
          TestRecordFactory.Create(t0, eventCode: "ev.hold.scoped", category: "general", severity: AuditSeverity.Info, scopeType: "guild", scopeId: "g-held"),
          TestRecordFactory.Create(t0, eventCode: "ev.hold.untyped", category: "general", severity: AuditSeverity.Info, scopeType: null, scopeId: "untyped-held"),
          TestRecordFactory.Create(t0, eventCode: "ev.hold.global", category: "general", severity: AuditSeverity.Info, scopeType: null, scopeId: null)
-      };
+      ];
 
       var policy = new AuditRetentionPolicy { DefaultRetention = TimeSpan.FromDays(1) };
       policy.SeverityRetention[AuditSeverity.Info] = TimeSpan.FromDays(1);

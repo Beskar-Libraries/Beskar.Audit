@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -15,6 +16,7 @@ using Beskar.Memory.Owners;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Metadata;
 
 namespace Beskar.Audit.EntityFrameworkCore.Interceptors;
 
@@ -29,6 +31,8 @@ public sealed class BeskarAuditSaveChangesInterceptor : SaveChangesInterceptor
    private const int InitialDiffBufferCapacity = 256;
    private const int StackHashThreshold = 256;
 
+   private const string ErasedPlaceholder = "[ERASED]";
+
    private static readonly ConcurrentDictionary<Type, Dictionary<string, EfCoreTrackedPropertyPolicy>> PolicyCache = new();
 
    private readonly IAuditRedactor? _redactor;
@@ -37,6 +41,8 @@ public sealed class BeskarAuditSaveChangesInterceptor : SaveChangesInterceptor
    private readonly IAuditContextEnricher[] _enrichers;
    private readonly EfCoreAuditInterceptorOptions _options;
    private readonly AsyncLocal<bool> _inHook = new();
+
+   private readonly ConditionalWeakTable<DbContext, EfCorePendingAuditBatch> _pendingBatches = new();
 
    /// <summary>Creates a save-changes interceptor with optional redaction, crypto-shredding, hashing, and enrichment services.</summary>
    public BeskarAuditSaveChangesInterceptor(
@@ -72,10 +78,7 @@ public sealed class BeskarAuditSaveChangesInterceptor : SaveChangesInterceptor
 
          try
          {
-            CaptureAuditEntriesAsync(eventData.Context, CancellationToken.None)
-               .AsTask()
-               .GetAwaiter()
-               .GetResult();
+            CaptureAuditEntries(eventData.Context);
          }
          finally
          {
@@ -109,7 +112,408 @@ public sealed class BeskarAuditSaveChangesInterceptor : SaveChangesInterceptor
       return await base.SavingChangesAsync(eventData, result, cancellationToken).ConfigureAwait(false);
    }
 
+   /// <inheritdoc />
+   public override int SavedChanges(SaveChangesCompletedEventData eventData, int result)
+   {
+      if (eventData.Context is not null && !_inHook.Value)
+      {
+         var batch = TakePendingBatch(eventData.Context);
+
+         if (batch is { DeferredAdded.Count: > 0 })
+         {
+            _inHook.Value = true;
+
+            try
+            {
+               FlushDeferredEntries(eventData.Context, batch.DeferredAdded);
+            }
+            finally
+            {
+               _inHook.Value = false;
+            }
+         }
+      }
+
+      return base.SavedChanges(eventData, result);
+   }
+
+   /// <inheritdoc />
+   public override async ValueTask<int> SavedChangesAsync(
+      SaveChangesCompletedEventData eventData,
+      int result,
+      CancellationToken cancellationToken = default)
+   {
+      if (eventData.Context is not null && !_inHook.Value)
+      {
+         var batch = TakePendingBatch(eventData.Context);
+
+         if (batch is { DeferredAdded.Count: > 0 })
+         {
+            _inHook.Value = true;
+
+            try
+            {
+               await FlushDeferredEntriesAsync(eventData.Context, batch.DeferredAdded, cancellationToken)
+                  .ConfigureAwait(false);
+            }
+            finally
+            {
+               _inHook.Value = false;
+            }
+         }
+      }
+
+      return await base.SavedChangesAsync(eventData, result, cancellationToken).ConfigureAwait(false);
+   }
+
+   /// <inheritdoc />
+   public override void SaveChangesFailed(DbContextErrorEventData eventData)
+   {
+      if (eventData.Context is not null && !_inHook.Value)
+      {
+         RollbackPendingBatch(eventData.Context);
+      }
+
+      base.SaveChangesFailed(eventData);
+   }
+
+   /// <inheritdoc />
+   public override Task SaveChangesFailedAsync(
+      DbContextErrorEventData eventData,
+      CancellationToken cancellationToken = default)
+   {
+      if (eventData.Context is not null && !_inHook.Value)
+      {
+         RollbackPendingBatch(eventData.Context);
+      }
+
+      return base.SaveChangesFailedAsync(eventData, cancellationToken);
+   }
+
+   /// <inheritdoc />
+   public override void SaveChangesCanceled(DbContextEventData eventData)
+   {
+      if (eventData.Context is not null && !_inHook.Value)
+      {
+         RollbackPendingBatch(eventData.Context);
+      }
+
+      base.SaveChangesCanceled(eventData);
+   }
+
+   /// <inheritdoc />
+   public override Task SaveChangesCanceledAsync(
+      DbContextEventData eventData,
+      CancellationToken cancellationToken = default)
+   {
+      if (eventData.Context is not null && !_inHook.Value)
+      {
+         RollbackPendingBatch(eventData.Context);
+      }
+
+      return base.SaveChangesCanceledAsync(eventData, cancellationToken);
+   }
+
+   private void CaptureAuditEntries(DbContext db)
+   {
+      _pendingBatches.Remove(db);
+
+      var trackedEntries = CollectTrackedEntries(db);
+
+      if (trackedEntries is null || trackedEntries.Count == 0)
+      {
+         return;
+      }
+
+      var context = BuildEnrichedContext();
+      var timeProvider = _options.TimeProvider ?? TimeProvider.System;
+      var batch = new EfCorePendingAuditBatch();
+
+      try
+      {
+         for (var i = 0; i < trackedEntries.Count; i++)
+         {
+            var entry = trackedEntries[i];
+            var tracked = (IAuditTrackedEntity)entry.Entity;
+            var clrType = entry.Metadata.ClrType;
+            var policies = PolicyCache.GetOrAdd(clrType, BuildPolicies);
+            var now = timeProvider.GetUtcNow();
+
+            if (entry.State == EntityState.Added && HasDatabaseGeneratedPrimaryKey(entry))
+            {
+               batch.DeferredAdded.Add(new EfCoreDeferredTrackedEntity(entry, tracked, clrType, policies, context, now));
+               continue;
+            }
+
+            var record = TryBuildAuditRecord(entry, entry.State, tracked, clrType, policies, context, now);
+
+            if (record is null)
+            {
+               continue;
+            }
+
+            var staged = EfCoreAuditWriteHelper.StageRecordWithTracking(
+               db,
+               record,
+               _options.EnableTransactionalHashChain,
+               _options.EnableOutbox,
+               _hasher);
+
+            TrackStagedItem(batch, staged);
+         }
+      }
+      catch
+      {
+         RollbackBatch(db, batch);
+         throw;
+      }
+
+      if (batch.StagedEntries.Count > 0 || batch.DeferredAdded.Count > 0)
+      {
+         _pendingBatches.AddOrUpdate(db, batch);
+      }
+   }
+
    private async ValueTask CaptureAuditEntriesAsync(DbContext db, CancellationToken ct)
+   {
+      _pendingBatches.Remove(db);
+
+      var trackedEntries = CollectTrackedEntries(db);
+
+      if (trackedEntries is null || trackedEntries.Count == 0)
+      {
+         return;
+      }
+
+      var context = BuildEnrichedContext();
+      var timeProvider = _options.TimeProvider ?? TimeProvider.System;
+      var batch = new EfCorePendingAuditBatch();
+
+      try
+      {
+         for (var i = 0; i < trackedEntries.Count; i++)
+         {
+            var entry = trackedEntries[i];
+            var tracked = (IAuditTrackedEntity)entry.Entity;
+            var clrType = entry.Metadata.ClrType;
+            var policies = PolicyCache.GetOrAdd(clrType, BuildPolicies);
+            var now = timeProvider.GetUtcNow();
+
+            if (entry.State == EntityState.Added && HasDatabaseGeneratedPrimaryKey(entry))
+            {
+               batch.DeferredAdded.Add(new EfCoreDeferredTrackedEntity(entry, tracked, clrType, policies, context, now));
+               continue;
+            }
+
+            var record = TryBuildAuditRecord(entry, entry.State, tracked, clrType, policies, context, now);
+
+            if (record is null)
+            {
+               continue;
+            }
+
+            var staged = await EfCoreAuditWriteHelper.StageRecordWithTrackingAsync(
+               db,
+               record,
+               _options.EnableTransactionalHashChain,
+               _options.EnableOutbox,
+               _hasher,
+               ct).ConfigureAwait(false);
+
+            TrackStagedItem(batch, staged);
+         }
+      }
+      catch
+      {
+         RollbackBatch(db, batch);
+         throw;
+      }
+
+      if (batch.StagedEntries.Count > 0 || batch.DeferredAdded.Count > 0)
+      {
+         _pendingBatches.AddOrUpdate(db, batch);
+      }
+   }
+
+   private void FlushDeferredEntries(DbContext db, List<EfCoreDeferredTrackedEntity> deferredEntries)
+   {
+      var deferredBatch = new EfCorePendingAuditBatch();
+
+      try
+      {
+         for (var i = 0; i < deferredEntries.Count; i++)
+         {
+            var deferred = deferredEntries[i];
+            var record = TryBuildAuditRecord(
+               deferred.Entry,
+               EntityState.Added,
+               deferred.Tracked,
+               deferred.ClrType,
+               deferred.Policies,
+               deferred.Context,
+               deferred.OccurredAtUtc);
+
+            if (record is null)
+            {
+               continue;
+            }
+
+            var staged = EfCoreAuditWriteHelper.StageRecordWithTracking(
+               db,
+               record,
+               _options.EnableTransactionalHashChain,
+               _options.EnableOutbox,
+               _hasher);
+
+            TrackStagedItem(deferredBatch, staged);
+         }
+
+         if (deferredBatch.StagedEntries.Count > 0)
+         {
+            db.SaveChanges();
+         }
+      }
+      catch
+      {
+         RollbackBatch(db, deferredBatch);
+         throw;
+      }
+   }
+
+   private async ValueTask FlushDeferredEntriesAsync(
+      DbContext db,
+      List<EfCoreDeferredTrackedEntity> deferredEntries,
+      CancellationToken ct)
+   {
+      var deferredBatch = new EfCorePendingAuditBatch();
+
+      try
+      {
+         for (var i = 0; i < deferredEntries.Count; i++)
+         {
+            var deferred = deferredEntries[i];
+            var record = TryBuildAuditRecord(
+               deferred.Entry,
+               EntityState.Added,
+               deferred.Tracked,
+               deferred.ClrType,
+               deferred.Policies,
+               deferred.Context,
+               deferred.OccurredAtUtc);
+
+            if (record is null)
+            {
+               continue;
+            }
+
+            var staged = await EfCoreAuditWriteHelper.StageRecordWithTrackingAsync(
+               db,
+               record,
+               _options.EnableTransactionalHashChain,
+               _options.EnableOutbox,
+               _hasher,
+               ct).ConfigureAwait(false);
+
+            TrackStagedItem(deferredBatch, staged);
+         }
+
+         if (deferredBatch.StagedEntries.Count > 0)
+         {
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+         }
+      }
+      catch
+      {
+         RollbackBatch(db, deferredBatch);
+         throw;
+      }
+   }
+
+   private EfCorePendingAuditBatch? TakePendingBatch(DbContext db)
+   {
+      if (!_pendingBatches.TryGetValue(db, out var batch))
+      {
+         return null;
+      }
+
+      _pendingBatches.Remove(db);
+      return batch;
+   }
+
+   private void RollbackPendingBatch(DbContext db)
+   {
+      var batch = TakePendingBatch(db);
+
+      if (batch is not null)
+      {
+         RollbackBatch(db, batch);
+      }
+   }
+
+   private static void TrackStagedItem(EfCorePendingAuditBatch batch, in EfCoreStagedAuditItem staged)
+   {
+      batch.StagedEntries.Add(staged.Entry);
+
+      if (staged.Outbox is not null)
+      {
+         batch.StagedOutbox.Add(staged.Outbox);
+      }
+
+      if (staged.HeadSnapshot is { } headSnapshot)
+      {
+         batch.HeadSnapshots.TryAdd(headSnapshot.Head.ScopeKey, headSnapshot);
+      }
+   }
+
+   private static void RollbackBatch(DbContext db, EfCorePendingAuditBatch batch)
+   {
+      for (var i = 0; i < batch.StagedEntries.Count; i++)
+      {
+         db.Entry(batch.StagedEntries[i]).State = EntityState.Detached;
+      }
+
+      for (var i = 0; i < batch.StagedOutbox.Count; i++)
+      {
+         db.Entry(batch.StagedOutbox[i]).State = EntityState.Detached;
+      }
+
+      foreach (var snapshot in batch.HeadSnapshots.Values)
+      {
+         var headEntry = db.Entry(snapshot.Head);
+
+         if (snapshot.WasAdded)
+         {
+            headEntry.State = EntityState.Detached;
+         }
+         else
+         {
+            snapshot.Head.LastSequence = snapshot.OriginalLastSequence;
+            snapshot.Head.LastHash = snapshot.OriginalLastHash;
+            snapshot.Head.UpdatedAtUtcTicks = snapshot.OriginalUpdatedAtUtcTicks;
+            snapshot.Head.Version = snapshot.OriginalVersion;
+            headEntry.State = snapshot.OriginalState;
+         }
+      }
+
+      batch.StagedEntries.Clear();
+      batch.StagedOutbox.Clear();
+      batch.HeadSnapshots.Clear();
+      batch.DeferredAdded.Clear();
+   }
+
+   private AuditContextData BuildEnrichedContext()
+   {
+      var context = default(AuditContextData);
+
+      for (var i = 0; i < _enrichers.Length; i++)
+      {
+         _enrichers[i].Enrich(ref context);
+      }
+
+      return context;
+   }
+
+   private static List<EntityEntry>? CollectTrackedEntries(DbContext db)
    {
       List<EntityEntry>? trackedEntries = null;
 
@@ -122,89 +526,98 @@ public sealed class BeskarAuditSaveChangesInterceptor : SaveChangesInterceptor
          }
       }
 
-      if (trackedEntries is null || trackedEntries.Count == 0)
+      return trackedEntries;
+   }
+
+   private AuditRecord? TryBuildAuditRecord(
+      EntityEntry entry,
+      EntityState effectiveState,
+      IAuditTrackedEntity tracked,
+      Type clrType,
+      Dictionary<string, EfCoreTrackedPropertyPolicy> policies,
+      in AuditContextData context,
+      DateTimeOffset now)
+   {
+      var action = effectiveState switch
       {
-         return;
+         EntityState.Added => "created",
+         EntityState.Modified => "updated",
+         EntityState.Deleted => "deleted",
+         _ => "changed"
+      };
+
+      var subjectId = tracked.AuditSubjectId ?? tracked.AuditTargetId;
+      var payloadUtf8 = BuildEntityDiffPayload(entry, effectiveState, policies, subjectId, out var changedCount);
+
+      if (payloadUtf8 is null || changedCount == 0)
+      {
+         return null;
       }
 
-      var context = default(AuditContextData);
+      var entitySlug = clrType.Name.ToLowerInvariant();
+      var category = tracked.AuditCategory ?? tracked.AuditScopeType;
+      var eventCode = string.Create(CultureInfo.InvariantCulture, $"entity.{entitySlug}.{action}");
+      var message = string.Create(
+         CultureInfo.InvariantCulture,
+         $"{clrType.Name} '{tracked.AuditTargetId}' {action} ({changedCount} field(s))");
 
-      for (var i = 0; i < _enrichers.Length; i++)
+      return new AuditRecord
       {
-         _enrichers[i].Enrich(ref context);
-      }
-
-      var timeProvider = _options.TimeProvider ?? TimeProvider.System;
-
-      for (var i = 0; i < trackedEntries.Count; i++)
-      {
-         var entry = trackedEntries[i];
-         var tracked = (IAuditTrackedEntity)entry.Entity;
-         var clrType = entry.Metadata.ClrType;
-         var policies = PolicyCache.GetOrAdd(clrType, BuildPolicies);
-
-         var action = entry.State switch
-         {
-            EntityState.Added => "created",
-            EntityState.Modified => "updated",
-            EntityState.Deleted => "deleted",
-            _ => "changed"
-         };
-
-         var subjectId = tracked.AuditSubjectId ?? tracked.AuditTargetId;
-         var payloadUtf8 = BuildEntityDiffPayload(entry, policies, subjectId, out var changedCount);
-
-         if (payloadUtf8 is null || changedCount == 0)
-         {
-            continue;
-         }
-
-         var now = timeProvider.GetUtcNow();
-         var entitySlug = clrType.Name.ToLowerInvariant();
-         var category = tracked.AuditCategory ?? tracked.AuditScopeType;
-         var eventCode = string.Create(CultureInfo.InvariantCulture, $"entity.{entitySlug}.{action}");
-         var message = string.Create(
-            CultureInfo.InvariantCulture,
-            $"{clrType.Name} '{tracked.AuditTargetId}' {action} ({changedCount} field(s))");
-
-         var record = new AuditRecord
-         {
-            Id = AuditRecordId.NewId(now),
-            OccurredAtUtc = now,
-            EventCode = eventCode,
-            EventVersion = 1,
-            Category = category,
-            Severity = _options.DefaultSeverity,
-            ScopeType = tracked.AuditScopeType,
-            ScopeId = tracked.AuditScopeId,
-            ActorId = context.ActorId,
-            TargetId = tracked.AuditTargetId,
-            SubjectId = subjectId,
-            Message = message,
-            PayloadUtf8 = payloadUtf8,
-            TraceId = context.TraceId,
-            CorrelationId = context.CorrelationId,
-            OperationId = context.OperationId,
-            ClientIp = context.ClientIp,
-            UserAgent = context.UserAgent
-         };
-
-         await EfCoreAuditWriteHelper.StageRecordAsync(
-            db,
-            record,
-            _options.EnableTransactionalHashChain,
-            _options.EnableOutbox,
-            _hasher,
-            ct).ConfigureAwait(false);
-      }
+         Id = AuditRecordId.NewId(now),
+         OccurredAtUtc = now,
+         EventCode = eventCode,
+         EventVersion = 1,
+         Category = category,
+         Severity = _options.DefaultSeverity,
+         ScopeType = tracked.AuditScopeType,
+         ScopeId = tracked.AuditScopeId,
+         ActorId = context.ActorId,
+         TargetId = tracked.AuditTargetId,
+         SubjectId = subjectId,
+         Message = message,
+         PayloadUtf8 = payloadUtf8,
+         TraceId = context.TraceId,
+         CorrelationId = context.CorrelationId,
+         OperationId = context.OperationId,
+         ClientIp = context.ClientIp,
+         UserAgent = context.UserAgent
+      };
    }
 
    private byte[]? BuildEntityDiffPayload(
       EntityEntry entry,
+      EntityState effectiveState,
       Dictionary<string, EfCoreTrackedPropertyPolicy> policies,
       string? subjectId,
       out int changedCount)
    {
+      var isModified = effectiveState == EntityState.Modified;
+      var hasTrackedValueDiff = false;
+
+      if (isModified)
+      {
+         foreach (var property in entry.Properties)
+         {
+            if (!property.IsModified)
+            {
+               continue;
+            }
+
+            var policy = ResolvePropertyPolicy(property, policies);
+
+            if (ShouldOmitProperty(policy))
+            {
+               continue;
+            }
+
+            if (!ArePropertyValuesEqual(property.OriginalValue, property.CurrentValue))
+            {
+               hasTrackedValueDiff = true;
+               break;
+            }
+         }
+      }
+
       var buffer = new ArrayBufferWriter<byte>(InitialDiffBufferCapacity);
       changedCount = 0;
 
@@ -217,30 +630,48 @@ public sealed class BeskarAuditSaveChangesInterceptor : SaveChangesInterceptor
       foreach (var property in entry.Properties)
       {
          var clrName = property.Metadata.Name;
+         var policy = ResolvePropertyPolicy(property, policies);
 
-         if (!policies.TryGetValue(clrName, out var policy))
-         {
-            policy = new EfCoreTrackedPropertyPolicy(
-               ToCamelCase(clrName),
-               Ignore: false,
-               IsRedacted: false,
-               RedactMode: AuditRedactionMode.Full,
-               RedactMask: "***",
-               IsHashed: false,
-               IsPersonalData: false);
-         }
-
-         if (policy.Ignore)
+         if (ShouldOmitProperty(policy))
          {
             continue;
          }
 
-         var before = entry.State == EntityState.Added ? null : property.OriginalValue;
-         var after = entry.State == EntityState.Deleted ? null : property.CurrentValue;
+         object? before;
+         object? after;
 
-         if (entry.State == EntityState.Modified && Equals(before, after))
+         if (isModified)
          {
-            continue;
+            if (!property.IsModified)
+            {
+               continue;
+            }
+
+            if (hasTrackedValueDiff)
+            {
+               if (ArePropertyValuesEqual(property.OriginalValue, property.CurrentValue))
+               {
+                  continue;
+               }
+
+               before = property.OriginalValue;
+               after = property.CurrentValue;
+            }
+            else
+            {
+               if (property.Metadata.IsPrimaryKey())
+               {
+                  continue;
+               }
+
+               before = null;
+               after = property.CurrentValue;
+            }
+         }
+         else
+         {
+            before = effectiveState == EntityState.Added ? null : property.OriginalValue;
+            after = effectiveState == EntityState.Deleted ? null : property.CurrentValue;
          }
 
          changedCount++;
@@ -279,12 +710,25 @@ public sealed class BeskarAuditSaveChangesInterceptor : SaveChangesInterceptor
       if (policy.IsPersonalData)
       {
          var text = Convert.ToString(value, CultureInfo.InvariantCulture);
+         string? protectedValue;
 
-         var protectedValue = _protector is not null
-            ? _protector.Protect(subjectId, clrPropertyName, text)
-            : _redactor is not null
+         if (_protector is not null)
+         {
+            try
+            {
+               protectedValue = _protector.Protect(subjectId, clrPropertyName, text);
+            }
+            catch (InvalidOperationException)
+            {
+               protectedValue = ErasedPlaceholder;
+            }
+         }
+         else
+         {
+            protectedValue = _redactor is not null
                ? _redactor.Redact(text, AuditRedactionMode.Full, "***")
                : "***";
+         }
 
          writer.WriteString(propertyNameUtf8, protectedValue);
          return;
@@ -333,13 +777,32 @@ public sealed class BeskarAuditSaveChangesInterceptor : SaveChangesInterceptor
             writer.WriteNumber(propertyNameUtf8, bt);
             break;
          case double d:
-            writer.WriteNumber(propertyNameUtf8, d);
+            if (double.IsNaN(d) || double.IsInfinity(d))
+            {
+               writer.WriteString(propertyNameUtf8, d.ToString(CultureInfo.InvariantCulture));
+            }
+            else
+            {
+               writer.WriteNumber(propertyNameUtf8, d);
+            }
+
             break;
          case float f:
-            writer.WriteNumber(propertyNameUtf8, f);
+            if (float.IsNaN(f) || float.IsInfinity(f))
+            {
+               writer.WriteString(propertyNameUtf8, f.ToString(CultureInfo.InvariantCulture));
+            }
+            else
+            {
+               writer.WriteNumber(propertyNameUtf8, f);
+            }
+
             break;
          case decimal dec:
             writer.WriteNumber(propertyNameUtf8, dec);
+            break;
+         case byte[] bytes:
+            writer.WriteBase64String(propertyNameUtf8, bytes);
             break;
          case Guid g:
             writer.WriteString(propertyNameUtf8, g);
@@ -356,32 +819,135 @@ public sealed class BeskarAuditSaveChangesInterceptor : SaveChangesInterceptor
       }
    }
 
+   private static bool HasDatabaseGeneratedPrimaryKey(EntityEntry entry)
+   {
+      var primaryKey = entry.Metadata.FindPrimaryKey();
+
+      if (primaryKey is null)
+      {
+         return false;
+      }
+
+      for (var i = 0; i < primaryKey.Properties.Count; i++)
+      {
+         var keyProperty = primaryKey.Properties[i];
+         var propertyEntry = entry.Property(keyProperty.Name);
+
+         if (propertyEntry.IsTemporary)
+         {
+            return true;
+         }
+
+         if (keyProperty.ValueGenerated.HasFlag(ValueGenerated.OnAdd)
+            && IsUnassignedKeyValue(propertyEntry.CurrentValue))
+         {
+            return true;
+         }
+      }
+
+      return false;
+   }
+
+   private static bool IsUnassignedKeyValue(object? value)
+   {
+      return value switch
+      {
+         null => true,
+         int i => i == 0,
+         long l => l == 0L,
+         short s => s == 0,
+         byte b => b == 0,
+         Guid g => g == Guid.Empty,
+         _ => false
+      };
+   }
+
+   private static bool ShouldOmitProperty(in EfCoreTrackedPropertyPolicy policy)
+      => policy.Ignore || (policy.IsRedacted && policy.RedactMode == AuditRedactionMode.Remove);
+
+   private static bool ArePropertyValuesEqual(object? before, object? after)
+   {
+      if (ReferenceEquals(before, after))
+      {
+         return true;
+      }
+
+      if (before is byte[] leftBytes && after is byte[] rightBytes)
+      {
+         return leftBytes.AsSpan().SequenceEqual(rightBytes);
+      }
+
+      return Equals(before, after);
+   }
+
+   private static EfCoreTrackedPropertyPolicy ResolvePropertyPolicy(
+      PropertyEntry property,
+      Dictionary<string, EfCoreTrackedPropertyPolicy> policies)
+   {
+      var clrName = property.Metadata.Name;
+
+      if (policies.TryGetValue(clrName, out var policy))
+      {
+         return policy;
+      }
+
+      if (property.Metadata.PropertyInfo is { } propertyInfo)
+      {
+         return CreatePolicyFromProperty(propertyInfo);
+      }
+
+      return new EfCoreTrackedPropertyPolicy(
+         ToCamelCase(clrName),
+         Ignore: false,
+         IsRedacted: false,
+         RedactMode: AuditRedactionMode.Full,
+         RedactMask: "***",
+         IsHashed: false,
+         IsPersonalData: false);
+   }
+
    private static Dictionary<string, EfCoreTrackedPropertyPolicy> BuildPolicies(Type type)
    {
-      var properties = type.GetProperties(BindingFlags.Public | BindingFlags.Instance);
-      var map = new Dictionary<string, EfCoreTrackedPropertyPolicy>(properties.Length, StringComparer.Ordinal);
+      var map = new Dictionary<string, EfCoreTrackedPropertyPolicy>(StringComparer.Ordinal);
 
-      for (var i = 0; i < properties.Length; i++)
+      for (var current = type; current is not null && current != typeof(object); current = current.BaseType)
       {
-         var property = properties[i];
-         var ignore = property.GetCustomAttribute<AuditIgnoreAttribute>() is not null;
-         var redact = property.GetCustomAttribute<AuditRedactAttribute>();
-         var hash = property.GetCustomAttribute<AuditHashAttribute>() is not null;
-         var personalData = property.GetCustomAttribute<AuditPersonalDataAttribute>() is not null;
-         var explicitName = property.GetCustomAttribute<AuditPropertyNameAttribute>()?.Name;
-         var jsonName = string.IsNullOrWhiteSpace(explicitName) ? ToCamelCase(property.Name) : explicitName;
+         var properties = current.GetProperties(
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly);
 
-         map[property.Name] = new EfCoreTrackedPropertyPolicy(
-            jsonName,
-            ignore,
-            redact is not null,
-            redact?.Mode ?? AuditRedactionMode.Full,
-            redact?.Mask ?? "***",
-            hash,
-            personalData);
+         for (var i = 0; i < properties.Length; i++)
+         {
+            var property = properties[i];
+
+            if (map.ContainsKey(property.Name))
+            {
+               continue;
+            }
+
+            map[property.Name] = CreatePolicyFromProperty(property);
+         }
       }
 
       return map;
+   }
+
+   private static EfCoreTrackedPropertyPolicy CreatePolicyFromProperty(PropertyInfo property)
+   {
+      var ignore = property.GetCustomAttribute<AuditIgnoreAttribute>() is not null;
+      var redact = property.GetCustomAttribute<AuditRedactAttribute>();
+      var hash = property.GetCustomAttribute<AuditHashAttribute>() is not null;
+      var personalData = property.GetCustomAttribute<AuditPersonalDataAttribute>() is not null;
+      var explicitName = property.GetCustomAttribute<AuditPropertyNameAttribute>()?.Name;
+      var jsonName = string.IsNullOrWhiteSpace(explicitName) ? ToCamelCase(property.Name) : explicitName;
+
+      return new EfCoreTrackedPropertyPolicy(
+         jsonName,
+         ignore,
+         redact is not null,
+         redact?.Mode ?? AuditRedactionMode.Full,
+         redact?.Mask ?? "***",
+         hash,
+         personalData);
    }
 
    private static string? ComputeFallbackSha256(string? value)
@@ -399,11 +965,18 @@ public sealed class BeskarAuditSaveChangesInterceptor : SaveChangesInterceptor
          : new SpanOwner<byte>(byteCount, clearArray: false);
 
       var written = Encoding.UTF8.GetBytes(value.AsSpan(), owner.Span);
-      Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
 
-      SHA256.HashData(owner.Span[..written], digest);
+      try
+      {
+         Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+         SHA256.HashData(owner.Span[..written], digest);
 
-      return Convert.ToHexStringLower(digest);
+         return string.Concat("sha256:", Convert.ToHexStringLower(digest));
+      }
+      finally
+      {
+         CryptographicOperations.ZeroMemory(owner.Span[..written]);
+      }
    }
 
    private static string ToCamelCase(string name)

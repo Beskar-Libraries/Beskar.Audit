@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Globalization;
 using System.Text;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Interfaces;
@@ -12,6 +13,7 @@ namespace Beskar.Audit.EntityFrameworkCore.Internal;
 internal static class EfCoreChainVerificationHelper
 {
    private const int StackSignatureThreshold = 128;
+   private const int MaxSignatureBase64Length = 65536;
    private const int InitialPayloadCapacity = 256;
 
    public static AuditCheckpoint CreateCheckpoint(
@@ -67,12 +69,12 @@ internal static class EfCoreChainVerificationHelper
 
       var base64Span = checkpoint.SignatureBase64.AsSpan();
 
-      if (base64Span.IsEmpty)
+      if (base64Span.IsEmpty || base64Span.Length > MaxSignatureBase64Length)
       {
          return false;
       }
 
-      var maxBytes = ((base64Span.Length + 3) / 4) * 3;
+      var maxBytes = (int)((((long)base64Span.Length + 3L) / 4L) * 3L);
       Span<byte> stackBuffer = stackalloc byte[StackSignatureThreshold];
 
       using var signatureOwner = maxBytes <= stackBuffer.Length
@@ -101,6 +103,7 @@ internal static class EfCoreChainVerificationHelper
    }
 
    public static async ValueTask<AuditChainVerificationResult> VerifyRangeAsync(
+      AuditScopeKey expectedScope,
       IAsyncEnumerable<AuditRecord> orderedAscendingRecords,
       AuditSequenceNumber startSequence,
       AuditHash startPreviousHash,
@@ -116,19 +119,26 @@ internal static class EfCoreChainVerificationHelper
          throw new ArgumentOutOfRangeException(nameof(startSequence), "Start sequence must be >= 1.");
       }
 
+      var effectiveHasher = hasher ?? DefaultAuditHasher.Instance;
       var expectedPrevious = startPreviousHash.IsEmpty ? AuditHash.Genesis : startPreviousHash;
       var lastSequence = new AuditSequenceNumber(startSequence.Value - 1);
       var lastHash = startSequence.Value > 1 ? expectedPrevious : AuditHash.Empty;
 
-      if (expectedCheckpoint is not null && checkpointVerifier is not null)
+      if (expectedCheckpoint is not null)
       {
-         if (hasher is null)
+         if (!expectedCheckpoint.Scope.Equals(expectedScope))
          {
-            throw new InvalidOperationException(
-               "Verifying a signed checkpoint requires a non-null IAuditHasher instance.");
+            return AuditChainVerificationResult.Failed(
+               0,
+               lastSequence,
+               lastHash,
+               null,
+               AuditChainFailureReason.CheckpointMismatch,
+               "Expected checkpoint scope does not match the verified chain scope.");
          }
 
-         if (!VerifyCheckpointSignature(expectedCheckpoint, checkpointVerifier, hasher))
+         if (checkpointVerifier is not null
+            && !VerifyCheckpointSignature(expectedCheckpoint, checkpointVerifier, effectiveHasher))
          {
             return AuditChainVerificationResult.Failed(
                0,
@@ -140,9 +150,27 @@ internal static class EfCoreChainVerificationHelper
          }
       }
 
+      var checkpointMatched = expectedCheckpoint is null;
+
+      if (expectedCheckpoint is not null && expectedCheckpoint.UpToSequence < startSequence)
+      {
+         if (expectedCheckpoint.UpToSequence.Value != startSequence.Value - 1
+            || !expectedCheckpoint.HeadHash.Equals(expectedPrevious))
+         {
+            return AuditChainVerificationResult.Failed(
+               0,
+               lastSequence,
+               lastHash,
+               null,
+               AuditChainFailureReason.CheckpointMismatch,
+               "Checkpoint precedes verified range and does not match the starting chain anchor.");
+         }
+
+         checkpointMatched = true;
+      }
+
       var expectedSequence = startSequence;
       var verifiedCount = 0;
-      var checkpointMatched = expectedCheckpoint is null || expectedCheckpoint.UpToSequence < startSequence;
 
       await foreach (var record in orderedAscendingRecords.WithCancellation(ct).ConfigureAwait(false))
       {
@@ -154,10 +182,10 @@ internal static class EfCoreChainVerificationHelper
                lastHash,
                record.Id,
                AuditChainFailureReason.MissingHash,
-               $"Record {record.Id} is missing its computed hash.");
+               string.Create(CultureInfo.InvariantCulture, $"Record {record.Id} is missing its computed hash."));
          }
 
-         if (!record.ScopeSequence.IsGenesis && record.ScopeSequence != expectedSequence)
+         if (record.ScopeSequence != expectedSequence)
          {
             return AuditChainVerificationResult.Failed(
                verifiedCount,
@@ -165,13 +193,10 @@ internal static class EfCoreChainVerificationHelper
                lastHash,
                record.Id,
                AuditChainFailureReason.SequenceGap,
-               $"Expected sequence {expectedSequence.Value}, found {record.ScopeSequence.Value}.");
+               string.Create(CultureInfo.InvariantCulture, $"Expected sequence {expectedSequence.Value}, found {record.ScopeSequence.Value}."));
          }
 
-         var effectiveSequence = record.ScopeSequence.IsGenesis ? expectedSequence : record.ScopeSequence;
-         var actualPrevious = record.PreviousHash.IsEmpty ? AuditHash.Genesis : record.PreviousHash;
-
-         if (!actualPrevious.Equals(expectedPrevious))
+         if (record.PreviousHash.IsEmpty || !record.PreviousHash.Equals(expectedPrevious))
          {
             return AuditChainVerificationResult.Failed(
                verifiedCount,
@@ -179,46 +204,43 @@ internal static class EfCoreChainVerificationHelper
                lastHash,
                record.Id,
                AuditChainFailureReason.PreviousHashMismatch,
-               $"PreviousHash mismatch at sequence {effectiveSequence.Value}.");
+               string.Create(CultureInfo.InvariantCulture, $"PreviousHash mismatch at sequence {record.ScopeSequence.Value}."));
          }
 
-         if (hasher is not null)
-         {
-            var recomputed = hasher.ComputeRecordHash(record, effectiveSequence, actualPrevious);
+         var recomputed = effectiveHasher.ComputeRecordHash(record, record.ScopeSequence, record.PreviousHash);
 
-            if (!recomputed.Equals(record.Hash))
+         if (!recomputed.Equals(record.Hash))
+         {
+            return AuditChainVerificationResult.Failed(
+               verifiedCount,
+               lastSequence,
+               lastHash,
+               record.Id,
+               AuditChainFailureReason.HashMismatch,
+               string.Create(CultureInfo.InvariantCulture, $"Tampering detected at sequence {record.ScopeSequence.Value}: digest mismatch."));
+         }
+
+         if (expectedCheckpoint is not null && record.ScopeSequence == expectedCheckpoint.UpToSequence)
+         {
+            if (!record.Hash.Equals(expectedCheckpoint.HeadHash))
             {
                return AuditChainVerificationResult.Failed(
                   verifiedCount,
                   lastSequence,
                   lastHash,
                   record.Id,
-                  AuditChainFailureReason.HashMismatch,
-                  $"Tampering detected at sequence {effectiveSequence.Value}: digest mismatch.");
-            }
-         }
-
-         verifiedCount++;
-         lastSequence = effectiveSequence;
-         lastHash = record.Hash;
-         expectedPrevious = record.Hash;
-         expectedSequence = effectiveSequence.Next();
-
-         if (expectedCheckpoint is not null && effectiveSequence == expectedCheckpoint.UpToSequence)
-         {
-            if (!record.Hash.Equals(expectedCheckpoint.HeadHash))
-            {
-               return AuditChainVerificationResult.Failed(
-                  verifiedCount - 1,
-                  lastSequence,
-                  lastHash,
-                  record.Id,
                   AuditChainFailureReason.CheckpointMismatch,
-                  $"Digest at sequence {effectiveSequence.Value} does not match anchored checkpoint HeadHash.");
+                  string.Create(CultureInfo.InvariantCulture, $"Digest at sequence {record.ScopeSequence.Value} does not match anchored checkpoint HeadHash."));
             }
 
             checkpointMatched = true;
          }
+
+         verifiedCount++;
+         lastSequence = record.ScopeSequence;
+         lastHash = record.Hash;
+         expectedPrevious = record.Hash;
+         expectedSequence = record.ScopeSequence.Next();
       }
 
       if (!checkpointMatched)
@@ -229,7 +251,7 @@ internal static class EfCoreChainVerificationHelper
             lastHash,
             null,
             AuditChainFailureReason.CheckpointMismatch,
-            $"Chain ended at sequence {lastSequence.Value} before anchored checkpoint sequence {expectedCheckpoint!.UpToSequence.Value}.");
+            string.Create(CultureInfo.InvariantCulture, $"Chain ended at sequence {lastSequence.Value} before anchored checkpoint sequence {expectedCheckpoint!.UpToSequence.Value}."));
       }
 
       return AuditChainVerificationResult.Valid(verifiedCount, lastSequence, lastHash);

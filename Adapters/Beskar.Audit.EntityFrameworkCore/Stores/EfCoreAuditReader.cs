@@ -19,7 +19,7 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
 {
    private readonly TContext? _scopedDb;
    private readonly IDbContextFactory<TContext>? _factory;
-   private readonly IAuditHasher? _hasher;
+   private readonly IAuditHasher _hasher;
    private readonly TimeProvider _timeProvider;
 
    /// <summary>Creates a reader bound to a scoped <typeparamref name="TContext"/> instance.</summary>
@@ -31,7 +31,7 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
       ArgumentNullException.ThrowIfNull(dbContext);
 
       _scopedDb = dbContext;
-      _hasher = hasher;
+      _hasher = hasher ?? DefaultAuditHasher.Instance;
       _timeProvider = timeProvider ?? TimeProvider.System;
    }
 
@@ -44,7 +44,7 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
       ArgumentNullException.ThrowIfNull(dbFactory);
 
       _factory = dbFactory;
-      _hasher = hasher;
+      _hasher = hasher ?? DefaultAuditHasher.Instance;
       _timeProvider = timeProvider ?? TimeProvider.System;
    }
 
@@ -67,28 +67,29 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
          {
             var cursorTicks = cursor.OccurredAtUtcTicks;
             var cursorId = cursor.RecordId.Value;
-
-            filtered = ascending
-               ? filtered.Where(e => e.OccurredAtUtcTicks >= cursorTicks)
-               : filtered.Where(e => e.OccurredAtUtcTicks <= cursorTicks);
-
-            filtered = ascending
-               ? filtered.OrderBy(e => e.OccurredAtUtcTicks).ThenBy(e => e.Id)
-               : filtered.OrderByDescending(e => e.OccurredAtUtcTicks).ThenByDescending(e => e.Id);
-
             var yielded = 0;
             var limit = query.Limit;
 
-            await foreach (var row in filtered.AsAsyncEnumerable().WithCancellation(ct).ConfigureAwait(false))
-            {
-               if (row.OccurredAtUtcTicks == cursorTicks)
-               {
-                  var idComparison = row.Id.CompareTo(cursorId);
+            var sameTickRows = await filtered
+               .Where(e => e.OccurredAtUtcTicks == cursorTicks)
+               .ToListAsync(ct)
+               .ConfigureAwait(false);
 
-                  if (ascending ? idComparison <= 0 : idComparison >= 0)
-                  {
-                     continue;
-                  }
+            if (sameTickRows.Count > 1)
+            {
+               sameTickRows.Sort(ascending
+                  ? static (left, right) => left.Id.CompareTo(right.Id)
+                  : static (left, right) => right.Id.CompareTo(left.Id));
+            }
+
+            for (var i = 0; i < sameTickRows.Count; i++)
+            {
+               var row = sameTickRows[i];
+               var idComparison = row.Id.CompareTo(cursorId);
+
+               if (ascending ? idComparison <= 0 : idComparison >= 0)
+               {
+                  continue;
                }
 
                yield return row.ToRecord();
@@ -98,6 +99,34 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
                {
                   yield break;
                }
+            }
+
+            var remainder = ascending
+               ? filtered
+                  .Where(e => e.OccurredAtUtcTicks > cursorTicks)
+                  .OrderBy(e => e.OccurredAtUtcTicks)
+                  .ThenBy(e => e.Id)
+               : filtered
+                  .Where(e => e.OccurredAtUtcTicks < cursorTicks)
+                  .OrderByDescending(e => e.OccurredAtUtcTicks)
+                  .ThenByDescending(e => e.Id);
+
+            if (limit > 0)
+            {
+               var remaining = limit - yielded;
+               var rows = await remainder.Take(remaining).ToListAsync(ct).ConfigureAwait(false);
+
+               for (var i = 0; i < rows.Count; i++)
+               {
+                  yield return rows[i].ToRecord();
+               }
+
+               yield break;
+            }
+
+            await foreach (var row in remainder.AsAsyncEnumerable().WithCancellation(ct).ConfigureAwait(false))
+            {
+               yield return row.ToRecord();
             }
 
             yield break;
@@ -179,6 +208,7 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
       IAuditCheckpointSigner? checkpointVerifier = null,
       CancellationToken ct = default)
       => EfCoreChainVerificationHelper.VerifyRangeAsync(
+         scope,
          QueryChainOrderedAsync(scope, minSequenceExclusive: 0, ct),
          AuditSequenceNumber.First,
          AuditHash.Genesis,
@@ -214,12 +244,6 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
       ArgumentNullException.ThrowIfNull(startCheckpoint);
       ArgumentNullException.ThrowIfNull(checkpointVerifier);
 
-      if (_hasher is null)
-      {
-         throw new InvalidOperationException(
-            "Verifying from a signed checkpoint requires a non-null IAuditHasher instance.");
-      }
-
       if (!EfCoreChainVerificationHelper.VerifyCheckpointSignature(startCheckpoint, checkpointVerifier, _hasher))
       {
          return AuditChainVerificationResult.Failed(
@@ -231,7 +255,19 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
             "Start checkpoint cryptographic signature is invalid.");
       }
 
+      if (endCheckpoint is not null && !endCheckpoint.Scope.Equals(startCheckpoint.Scope))
+      {
+         return AuditChainVerificationResult.Failed(
+            0,
+            startCheckpoint.UpToSequence,
+            startCheckpoint.HeadHash,
+            null,
+            AuditChainFailureReason.CheckpointMismatch,
+            "End checkpoint scope does not match start checkpoint scope.");
+      }
+
       return await EfCoreChainVerificationHelper.VerifyRangeAsync(
+         startCheckpoint.Scope,
          QueryChainOrderedAsync(startCheckpoint.Scope, startCheckpoint.UpToSequence.Value, ct),
          startCheckpoint.UpToSequence.Next(),
          startCheckpoint.HeadHash,
@@ -251,12 +287,6 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
       CancellationToken ct = default)
    {
       ArgumentNullException.ThrowIfNull(signer);
-
-      if (_hasher is null)
-      {
-         throw new InvalidOperationException(
-            "Creating a signed checkpoint requires a non-null IAuditHasher instance.");
-      }
 
       TContext? owned = null;
       var db = _scopedDb ?? (owned = await _factory!.CreateDbContextAsync(ct).ConfigureAwait(false));
@@ -288,6 +318,7 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
             var latest = await entriesQuery
                .OrderByDescending(e => e.ScopeSequence)
                .ThenByDescending(e => e.OccurredAtUtcTicks)
+               .ThenByDescending(e => e.Id)
                .FirstOrDefaultAsync(ct)
                .ConfigureAwait(false);
 
@@ -431,20 +462,19 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
       {
          var totalDeleted = 0L;
          var holds = ExtractLegalHolds(policy);
-         var overriddenCategories = ExtractKeys(policy.CategoryRetention);
+         var overriddenCategoriesLower = ExtractLowerKeys(policy.CategoryRetention);
 
          foreach (var entry in policy.CategoryRetention)
          {
-            if (entry.Value <= TimeSpan.Zero)
+            if (!TryComputeCutoffTicks(now, entry.Value, out var cutoffTicks))
             {
                continue;
             }
 
-            var cutoffTicks = (now - entry.Value).UtcTicks;
-            var category = entry.Key;
+            var categoryLower = entry.Key.ToLowerInvariant();
 
             var query = ExcludeLegalHolds(
-               db.Set<AuditEntryEntity>().Where(e => e.Category == category && e.OccurredAtUtcTicks < cutoffTicks),
+               db.Set<AuditEntryEntity>().Where(e => e.Category.ToLower() == categoryLower && e.OccurredAtUtcTicks < cutoffTicks),
                holds);
 
             totalDeleted += await DeleteMatchingAsync(db, query, ct).ConfigureAwait(false);
@@ -459,21 +489,20 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
                ? configuredTtl
                : policy.DefaultRetention;
 
-            if (ttl <= TimeSpan.Zero)
+            if (!TryComputeCutoffTicks(now, ttl, out var cutoffTicks))
             {
                continue;
             }
 
-            var cutoffTicks = (now - ttl).UtcTicks;
             var severityByte = (byte)severity;
 
             var query = ExcludeLegalHolds(
                db.Set<AuditEntryEntity>().Where(e => e.Severity == severityByte && e.OccurredAtUtcTicks < cutoffTicks),
                holds);
 
-            if (overriddenCategories.Length > 0)
+            if (overriddenCategoriesLower.Length > 0)
             {
-               query = query.Where(e => !overriddenCategories.Contains(e.Category));
+               query = query.Where(e => !overriddenCategoriesLower.Contains(e.Category.ToLower()));
             }
 
             totalDeleted += await DeleteMatchingAsync(db, query, ct).ConfigureAwait(false);
@@ -672,6 +701,26 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
       return rows.Count;
    }
 
+   private static bool TryComputeCutoffTicks(DateTimeOffset now, TimeSpan ttl, out long cutoffTicks)
+   {
+      if (ttl <= TimeSpan.Zero || ttl == TimeSpan.MaxValue)
+      {
+         cutoffTicks = 0;
+         return false;
+      }
+
+      var availableTicks = now.UtcTicks - DateTimeOffset.MinValue.UtcTicks;
+
+      if (ttl.Ticks > availableTicks)
+      {
+         cutoffTicks = 0;
+         return false;
+      }
+
+      cutoffTicks = now.UtcTicks - ttl.Ticks;
+      return true;
+   }
+
    private static AuditScopeKey[] ExtractLegalHolds(AuditRetentionPolicy policy)
    {
       if (policy.LegalHoldScopes.Count == 0)
@@ -685,7 +734,7 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
       return holds;
    }
 
-   private static string[] ExtractKeys(Dictionary<string, TimeSpan> dictionary)
+   private static string[] ExtractLowerKeys(Dictionary<string, TimeSpan> dictionary)
    {
       if (dictionary.Count == 0)
       {
@@ -693,7 +742,12 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
       }
 
       var keys = new string[dictionary.Count];
-      dictionary.Keys.CopyTo(keys, 0);
+      var index = 0;
+
+      foreach (var key in dictionary.Keys)
+      {
+         keys[index++] = key.ToLowerInvariant();
+      }
 
       return keys;
    }

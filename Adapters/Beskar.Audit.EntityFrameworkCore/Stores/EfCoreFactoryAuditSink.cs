@@ -62,6 +62,11 @@ public sealed class EfCoreFactoryAuditSink<TContext> : IAuditSink
          return;
       }
 
+      for (var i = 0; i < records.Count; i++)
+      {
+         ArgumentNullException.ThrowIfNull(records[i]);
+      }
+
       var bulkInserter = _options.BulkInserter
          ?? (_options.UseBulkInsert ? ParameterizedSqlBulkInserter.Instance : null);
 
@@ -76,17 +81,24 @@ public sealed class EfCoreFactoryAuditSink<TContext> : IAuditSink
          {
             if (bulkInserter is not null && db.Database.IsRelational())
             {
-               await using var transaction = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+               var strategy = db.Database.CreateExecutionStrategy();
 
-               var (entries, outboxRows, hasHeadChanges) = await PrepareBatchAsync(db, records, ct).ConfigureAwait(false);
-
-               if (hasHeadChanges)
+               await strategy.ExecuteAsync(async () =>
                {
-                  await db.SaveChangesAsync(ct).ConfigureAwait(false);
-               }
+                  db.ChangeTracker.Clear();
 
-               await bulkInserter.BulkInsertAsync(db, entries, outboxRows, ct).ConfigureAwait(false);
-               await transaction.CommitAsync(ct).ConfigureAwait(false);
+                  await using var transaction = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+                  var (entries, outboxRows, hasHeadChanges) = await PrepareBatchAsync(db, records, ct).ConfigureAwait(false);
+
+                  if (hasHeadChanges)
+                  {
+                     await db.SaveChangesAsync(ct).ConfigureAwait(false);
+                  }
+
+                  await bulkInserter.BulkInsertAsync(db, entries, outboxRows, ct).ConfigureAwait(false);
+                  await transaction.CommitAsync(ct).ConfigureAwait(false);
+               }).ConfigureAwait(false);
             }
             else
             {
@@ -224,28 +236,32 @@ public sealed class EfCoreFactoryAuditSink<TContext> : IAuditSink
 
    private static bool IsTransientConcurrencyOrLock(Exception ex)
    {
-      if (ex is DbUpdateConcurrencyException)
+      for (var current = ex; current is not null; current = current.InnerException)
       {
-         return true;
-      }
+         if (current is DbUpdateConcurrencyException)
+         {
+            return true;
+         }
 
-      if (ex is DbUpdateException updateException)
-      {
-         var message = updateException.InnerException?.Message ?? updateException.Message;
+         var message = current.Message;
 
          if (message.Contains("UNIQUE constraint", StringComparison.OrdinalIgnoreCase)
             || message.Contains("duplicate key", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("Duplicate entry", StringComparison.OrdinalIgnoreCase)
             || message.Contains("database is locked", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("SQLITE_BUSY", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("SQLITE_LOCKED", StringComparison.OrdinalIgnoreCase)
             || message.Contains("deadlock", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("could not serialize", StringComparison.OrdinalIgnoreCase))
+            || message.Contains("could not serialize", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("40P01", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("40001", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("1205", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("1213", StringComparison.OrdinalIgnoreCase))
          {
             return true;
          }
       }
 
-      var rootMessage = ex.Message;
-
-      return rootMessage.Contains("database is locked", StringComparison.OrdinalIgnoreCase)
-         || rootMessage.Contains("SQLITE_BUSY", StringComparison.OrdinalIgnoreCase);
+      return false;
    }
 }

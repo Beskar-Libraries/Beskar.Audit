@@ -76,9 +76,12 @@ public sealed class EfCoreAuditSink<TContext> : IAuditSink
 
       for (var i = 0; i < records.Count; i++)
       {
+         var record = records[i];
+         ArgumentNullException.ThrowIfNull(record);
+
          await EfCoreAuditWriteHelper.StageRecordAsync(
             _db,
-            records[i],
+            record,
             _options.EnableTransactionalHashChain,
             _options.EnableOutbox,
             _hasher,

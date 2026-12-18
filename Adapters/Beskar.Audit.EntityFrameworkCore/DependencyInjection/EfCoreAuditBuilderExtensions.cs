@@ -32,14 +32,19 @@ public static class EfCoreAuditBuilderExtensions
          var options = new EfCoreAuditSinkOptions { AutoSaveChanges = true };
          configure?.Invoke(options);
 
-         builder.Services.AddSingleton(provider => new EfCoreFactoryAuditSink<TContext>(
+         var alreadyRegistered = HasService(builder.Services, typeof(EfCoreFactoryAuditSink<TContext>));
+
+         builder.Services.Replace(ServiceDescriptor.Singleton(provider => new EfCoreFactoryAuditSink<TContext>(
             provider.GetRequiredService<IDbContextFactory<TContext>>(),
             options,
             provider.GetService<IAuditHasher>(),
-            provider.GetService<TimeProvider>()));
+            provider.GetService<TimeProvider>())));
 
-         builder.Services.AddSingleton<IAuditSink>(static provider =>
-            provider.GetRequiredService<EfCoreFactoryAuditSink<TContext>>());
+         if (!alreadyRegistered)
+         {
+            builder.Services.AddSingleton<IAuditSink>(static provider =>
+               provider.GetRequiredService<EfCoreFactoryAuditSink<TContext>>());
+         }
 
          if (registerAsReader)
          {
@@ -63,13 +68,18 @@ public static class EfCoreAuditBuilderExtensions
          var options = new EfCoreAuditSinkOptions { AutoSaveChanges = false };
          configure?.Invoke(options);
 
-         builder.Services.AddScoped(provider => new EfCoreAuditSink<TContext>(
+         var alreadyRegistered = HasService(builder.Services, typeof(EfCoreAuditSink<TContext>));
+
+         builder.Services.Replace(ServiceDescriptor.Scoped(provider => new EfCoreAuditSink<TContext>(
             provider.GetRequiredService<TContext>(),
             options,
-            provider.GetService<IAuditHasher>()));
+            provider.GetService<IAuditHasher>())));
 
-         builder.Services.AddScoped<IAuditSink>(static provider =>
-            provider.GetRequiredService<EfCoreAuditSink<TContext>>());
+         if (!alreadyRegistered)
+         {
+            builder.Services.AddScoped<IAuditSink>(static provider =>
+               provider.GetRequiredService<EfCoreAuditSink<TContext>>());
+         }
 
          PromoteToScoped(builder.Services, typeof(IAuditRecorder));
 
@@ -137,17 +147,17 @@ public static class EfCoreAuditBuilderExtensions
       {
          ArgumentNullException.ThrowIfNull(builder);
 
-         if (masterKek32 is { Length: > 0 and not 32 })
+         if (masterKek32 is not null && masterKek32.Length != 32)
          {
             throw new ArgumentException("Master KEK must be exactly 32 bytes.", nameof(masterKek32));
          }
 
          var keyCopy = masterKek32 is { Length: 32 } ? [.. masterKek32] : (byte[]?)null;
 
-         builder.Services.AddSingleton(provider => new EfCoreAuditSubjectKeyStore<TContext>(
+         builder.Services.Replace(ServiceDescriptor.Singleton(provider => new EfCoreAuditSubjectKeyStore<TContext>(
             provider.GetRequiredService<IDbContextFactory<TContext>>,
             keyCopy,
-            provider.GetService<TimeProvider>()));
+            provider.GetService<TimeProvider>())));
 
          builder.Services.Replace(ServiceDescriptor.Singleton<IAuditSubjectKeyStore>(static provider =>
             provider.GetRequiredService<EfCoreAuditSubjectKeyStore<TContext>>()));
@@ -196,6 +206,19 @@ public static class EfCoreAuditBuilderExtensions
 
          return builder;
       }
+   }
+
+   private static bool HasService(IServiceCollection services, Type serviceType)
+   {
+      for (var i = 0; i < services.Count; i++)
+      {
+         if (services[i].ServiceType == serviceType)
+         {
+            return true;
+         }
+      }
+
+      return false;
    }
 
    private static void PromoteToScoped(IServiceCollection services, Type serviceType)

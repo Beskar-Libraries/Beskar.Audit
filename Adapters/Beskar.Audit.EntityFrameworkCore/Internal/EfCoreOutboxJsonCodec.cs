@@ -183,132 +183,195 @@ internal static class EfCoreOutboxJsonCodec
 
             if (reader.TokenType != JsonTokenType.PropertyName)
             {
-               continue;
+               return false;
             }
 
             if (reader.ValueTextEquals("id"u8))
             {
-               if (!reader.Read()) break;
-               id = new AuditRecordId(reader.GetGuid());
+               if (!reader.Read() || reader.TokenType != JsonTokenType.String || !reader.TryGetGuid(out var parsedId))
+               {
+                  return false;
+               }
+
+               id = new AuditRecordId(parsedId);
             }
             else if (reader.ValueTextEquals("ts"u8))
             {
-               if (!reader.Read()) break;
-               occurredAtUtc = reader.GetDateTimeOffset();
+               if (!reader.Read() || reader.TokenType != JsonTokenType.String || !reader.TryGetDateTimeOffset(out occurredAtUtc))
+               {
+                  return false;
+               }
             }
             else if (reader.ValueTextEquals("code"u8))
             {
-               if (!reader.Read()) break;
+               if (!reader.Read() || reader.TokenType != JsonTokenType.String)
+               {
+                  return false;
+               }
+
                eventCode = reader.GetString() ?? string.Empty;
             }
             else if (reader.ValueTextEquals("ver"u8))
             {
-               if (!reader.Read()) break;
-               eventVersion = reader.GetInt32();
+               if (!reader.Read() || reader.TokenType != JsonTokenType.Number || !reader.TryGetInt32(out eventVersion) || eventVersion < 1)
+               {
+                  return false;
+               }
             }
             else if (reader.ValueTextEquals("cat"u8))
             {
-               if (!reader.Read()) break;
+               if (!reader.Read() || reader.TokenType != JsonTokenType.String)
+               {
+                  return false;
+               }
+
                category = reader.GetString() ?? string.Empty;
             }
             else if (reader.ValueTextEquals("sev"u8))
             {
-               if (!reader.Read()) break;
-               var rawSeverity = (AuditSeverity)reader.GetByte();
+               if (!reader.Read() || reader.TokenType != JsonTokenType.Number || !reader.TryGetByte(out var rawSeverityByte))
+               {
+                  return false;
+               }
+
+               var rawSeverity = (AuditSeverity)rawSeverityByte;
                severity = rawSeverity.IsFastDefined() ? rawSeverity : AuditSeverity.Info;
             }
             else if (reader.ValueTextEquals("st"u8))
             {
-               if (!reader.Read()) break;
-               scopeType = reader.GetString();
+               if (!TryReadNullableString(ref reader, out scopeType))
+               {
+                  return false;
+               }
             }
             else if (reader.ValueTextEquals("si"u8))
             {
-               if (!reader.Read()) break;
-               scopeId = reader.GetString();
+               if (!TryReadNullableString(ref reader, out scopeId))
+               {
+                  return false;
+               }
             }
             else if (reader.ValueTextEquals("act"u8))
             {
-               if (!reader.Read()) break;
-               actorId = reader.GetString();
+               if (!TryReadNullableString(ref reader, out actorId))
+               {
+                  return false;
+               }
             }
             else if (reader.ValueTextEquals("tgt"u8))
             {
-               if (!reader.Read()) break;
-               targetId = reader.GetString();
+               if (!TryReadNullableString(ref reader, out targetId))
+               {
+                  return false;
+               }
             }
             else if (reader.ValueTextEquals("sub"u8))
             {
-               if (!reader.Read()) break;
-               subjectId = reader.GetString();
+               if (!TryReadNullableString(ref reader, out subjectId))
+               {
+                  return false;
+               }
             }
             else if (reader.ValueTextEquals("msg"u8))
             {
-               if (!reader.Read()) break;
-               message = reader.GetString();
+               if (!TryReadNullableString(ref reader, out message))
+               {
+                  return false;
+               }
             }
             else if (reader.ValueTextEquals("pl"u8))
             {
-               if (!reader.Read()) break;
-               payloadJson = reader.GetString() ?? "{}";
+               if (!TryReadNullableString(ref reader, out var parsedPayload))
+               {
+                  return false;
+               }
+
+               payloadJson = string.IsNullOrWhiteSpace(parsedPayload) ? "{}" : parsedPayload;
             }
             else if (reader.ValueTextEquals("ex"u8))
             {
-               if (!reader.Read()) break;
-               extraJson = reader.GetString();
+               if (!TryReadNullableString(ref reader, out extraJson))
+               {
+                  return false;
+               }
             }
             else if (reader.ValueTextEquals("tr"u8))
             {
-               if (!reader.Read()) break;
-               traceId = reader.GetString();
+               if (!TryReadNullableString(ref reader, out traceId))
+               {
+                  return false;
+               }
             }
             else if (reader.ValueTextEquals("cor"u8))
             {
-               if (!reader.Read()) break;
-               correlationId = reader.GetString();
+               if (!TryReadNullableString(ref reader, out correlationId))
+               {
+                  return false;
+               }
             }
             else if (reader.ValueTextEquals("op"u8))
             {
-               if (!reader.Read()) break;
-               if (reader.TokenType == JsonTokenType.String && reader.TryGetGuid(out var operationGuid))
+               if (!reader.Read())
+               {
+                  return false;
+               }
+
+               if (reader.TokenType == JsonTokenType.Null)
+               {
+                  operationId = null;
+               }
+               else if (reader.TokenType == JsonTokenType.String && reader.TryGetGuid(out var operationGuid))
                {
                   operationId = new AuditOperationId(operationGuid);
+               }
+               else
+               {
+                  return false;
                }
             }
             else if (reader.ValueTextEquals("ip"u8))
             {
-               if (!reader.Read()) break;
-               clientIp = reader.GetString();
+               if (!TryReadNullableString(ref reader, out clientIp))
+               {
+                  return false;
+               }
             }
             else if (reader.ValueTextEquals("ua"u8))
             {
-               if (!reader.Read()) break;
-               userAgent = reader.GetString();
+               if (!TryReadNullableString(ref reader, out userAgent))
+               {
+                  return false;
+               }
             }
             else if (reader.ValueTextEquals("seq"u8))
             {
-               if (!reader.Read()) break;
-               scopeSequence = new AuditSequenceNumber(reader.GetInt64());
+               if (!reader.Read() || reader.TokenType != JsonTokenType.Number || !reader.TryGetInt64(out var seqValue) || seqValue < 0)
+               {
+                  return false;
+               }
+
+               scopeSequence = new AuditSequenceNumber(seqValue);
             }
             else if (reader.ValueTextEquals("ph"u8))
             {
-               if (!reader.Read()) break;
-               if (AuditHash.TryParse(reader.GetString(), CultureInfo.InvariantCulture, out var parsedPrevious))
+               if (!TryReadHash(ref reader, out previousHash))
                {
-                  previousHash = parsedPrevious;
+                  return false;
                }
             }
             else if (reader.ValueTextEquals("h"u8))
             {
-               if (!reader.Read()) break;
-               if (AuditHash.TryParse(reader.GetString(), CultureInfo.InvariantCulture, out var parsedHash))
+               if (!TryReadHash(ref reader, out hash))
                {
-                  hash = parsedHash;
+                  return false;
                }
             }
             else
             {
-               if (!reader.Read()) break;
+               if (!reader.Read())
+               {
+                  return false;
+               }
 
                if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
                {
@@ -317,7 +380,7 @@ internal static class EfCoreOutboxJsonCodec
             }
          }
 
-         if (!closed || string.IsNullOrEmpty(eventCode))
+         if (!closed || reader.Read() || string.IsNullOrEmpty(eventCode))
          {
             return false;
          }
@@ -358,5 +421,65 @@ internal static class EfCoreOutboxJsonCodec
       {
          return false;
       }
+      catch (InvalidOperationException)
+      {
+         return false;
+      }
+      catch (ArgumentOutOfRangeException)
+      {
+         return false;
+      }
+   }
+
+   private static bool TryReadNullableString(ref Utf8JsonReader reader, out string? value)
+   {
+      value = null;
+
+      if (!reader.Read())
+      {
+         return false;
+      }
+
+      if (reader.TokenType == JsonTokenType.Null)
+      {
+         return true;
+      }
+
+      if (reader.TokenType != JsonTokenType.String)
+      {
+         return false;
+      }
+
+      value = reader.GetString();
+      return true;
+   }
+
+   private static bool TryReadHash(ref Utf8JsonReader reader, out AuditHash value)
+   {
+      value = AuditHash.Empty;
+
+      if (!reader.Read())
+      {
+         return false;
+      }
+
+      if (reader.TokenType == JsonTokenType.Null)
+      {
+         return true;
+      }
+
+      if (reader.TokenType != JsonTokenType.String)
+      {
+         return false;
+      }
+
+      var text = reader.GetString();
+
+      if (string.IsNullOrEmpty(text))
+      {
+         return true;
+      }
+
+      return AuditHash.TryParse(text, CultureInfo.InvariantCulture, out value);
    }
 }

@@ -17,6 +17,7 @@ public sealed class ParameterizedSqlBulkInserter : IEfCoreAuditBulkInserter
 {
    private const int EntryColumnCount = 22;
    private const int OutboxColumnCount = 9;
+   private const int MaxValuesRowsPerStatement = 1000;
 
    private const int CachedParameterNameCount = 1024;
    private const int SqlStackCharThreshold = 1024;
@@ -151,7 +152,9 @@ public sealed class ParameterizedSqlBulkInserter : IEfCoreAuditBulkInserter
       CancellationToken ct)
    {
       var mapping = EfCoreBulkTableMapping.Resolve(db, sql, typeof(AuditEntryEntity), EntryPropertyNames);
-      var rowsPerChunk = Math.Max(1, MaxParametersPerStatement / EntryColumnCount);
+      var typeMappings = ResolveTypeMappings(db, typeof(AuditEntryEntity), EntryPropertyNames);
+      var rowsPerChunk = Math.Min(MaxValuesRowsPerStatement, Math.Max(1, MaxParametersPerStatement / EntryColumnCount));
+      var commandTimeout = db.Database.GetCommandTimeout();
 
       for (var offset = 0; offset < entries.Count; offset += rowsPerChunk)
       {
@@ -160,7 +163,12 @@ public sealed class ParameterizedSqlBulkInserter : IEfCoreAuditBulkInserter
          await using var command = connection.CreateCommand();
          command.Transaction = transaction;
 
-         PopulateEntriesCommand(command, sql, mapping, entries, offset, chunkLength);
+         if (commandTimeout.HasValue)
+         {
+            command.CommandTimeout = commandTimeout.Value;
+         }
+
+         PopulateEntriesCommand(command, sql, mapping, typeMappings, entries, offset, chunkLength);
 
          await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
       }
@@ -175,7 +183,9 @@ public sealed class ParameterizedSqlBulkInserter : IEfCoreAuditBulkInserter
       CancellationToken ct)
    {
       var mapping = EfCoreBulkTableMapping.Resolve(db, sql, typeof(AuditOutboxEntity), OutboxPropertyNames);
-      var rowsPerChunk = Math.Max(1, MaxParametersPerStatement / OutboxColumnCount);
+      var typeMappings = ResolveTypeMappings(db, typeof(AuditOutboxEntity), OutboxPropertyNames);
+      var rowsPerChunk = Math.Min(MaxValuesRowsPerStatement, Math.Max(1, MaxParametersPerStatement / OutboxColumnCount));
+      var commandTimeout = db.Database.GetCommandTimeout();
 
       for (var offset = 0; offset < outboxRows.Count; offset += rowsPerChunk)
       {
@@ -184,7 +194,12 @@ public sealed class ParameterizedSqlBulkInserter : IEfCoreAuditBulkInserter
          await using var command = connection.CreateCommand();
          command.Transaction = transaction;
 
-         PopulateOutboxCommand(command, sql, mapping, outboxRows, offset, chunkLength);
+         if (commandTimeout.HasValue)
+         {
+            command.CommandTimeout = commandTimeout.Value;
+         }
+
+         PopulateOutboxCommand(command, sql, mapping, typeMappings, outboxRows, offset, chunkLength);
 
          await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
       }
@@ -194,6 +209,7 @@ public sealed class ParameterizedSqlBulkInserter : IEfCoreAuditBulkInserter
       DbCommand command,
       ISqlGenerationHelper sql,
       in EfCoreBulkTableMapping mapping,
+      RelationalTypeMapping?[] typeMappings,
       IReadOnlyList<AuditEntryEntity> entries,
       int offset,
       int chunkLength)
@@ -217,28 +233,28 @@ public sealed class ParameterizedSqlBulkInserter : IEfCoreAuditBulkInserter
 
             var entity = entries[offset + row];
 
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.Id, isFirst: true);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.OccurredAtUtcTicks);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.ScopeSequence);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.EventCode);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.EventVersion);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.Category);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.Severity);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.ScopeType);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.ScopeId);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.ActorId);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.TargetId);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.SubjectId);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.Message);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.PayloadJson);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.ExtraJson);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.TraceId);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.CorrelationId);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.OperationId);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.ClientIp);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.UserAgent);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.PreviousHash);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.Hash);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.Id, typeMappings[0], isFirst: true);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.OccurredAtUtcTicks, typeMappings[1]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.ScopeSequence, typeMappings[2]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.EventCode, typeMappings[3]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.EventVersion, typeMappings[4]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.Category, typeMappings[5]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.Severity, typeMappings[6]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.ScopeType, typeMappings[7]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.ScopeId, typeMappings[8]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.ActorId, typeMappings[9]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.TargetId, typeMappings[10]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.SubjectId, typeMappings[11]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.Message, typeMappings[12]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.PayloadJson, typeMappings[13]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.ExtraJson, typeMappings[14]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.TraceId, typeMappings[15]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.CorrelationId, typeMappings[16]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.OperationId, typeMappings[17]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.ClientIp, typeMappings[18]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.UserAgent, typeMappings[19]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.PreviousHash, typeMappings[20]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.Hash, typeMappings[21]);
 
             writer.Add(')');
          }
@@ -255,6 +271,7 @@ public sealed class ParameterizedSqlBulkInserter : IEfCoreAuditBulkInserter
       DbCommand command,
       ISqlGenerationHelper sql,
       in EfCoreBulkTableMapping mapping,
+      RelationalTypeMapping?[] typeMappings,
       IReadOnlyList<AuditOutboxEntity> outboxRows,
       int offset,
       int chunkLength)
@@ -278,15 +295,15 @@ public sealed class ParameterizedSqlBulkInserter : IEfCoreAuditBulkInserter
 
             var entity = outboxRows[offset + row];
 
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.Id, isFirst: true);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.AuditEntryId);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.PayloadLineJson);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.CreatedAtUtcTicks);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.NextAttemptAtUtcTicks);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.AttemptCount);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.LastError);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.ProcessedAtUtcTicks);
-            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.DeadLettered);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.Id, typeMappings[0], isFirst: true);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.AuditEntryId, typeMappings[1]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.PayloadLineJson, typeMappings[2]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.CreatedAtUtcTicks, typeMappings[3]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.NextAttemptAtUtcTicks, typeMappings[4]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.AttemptCount, typeMappings[5]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.LastError, typeMappings[6]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.ProcessedAtUtcTicks, typeMappings[7]);
+            AppendParameter(command, sql, ref writer, ref parameterIndex, entity.DeadLettered, typeMappings[8]);
 
             writer.Add(')');
          }
@@ -297,6 +314,27 @@ public sealed class ParameterizedSqlBulkInserter : IEfCoreAuditBulkInserter
       {
          writer.Dispose();
       }
+   }
+
+   private static RelationalTypeMapping?[] ResolveTypeMappings(
+      DbContext db,
+      Type clrType,
+      ReadOnlySpan<string> propertyNames)
+   {
+      var entityType = db.Model.FindEntityType(clrType);
+      var mappings = new RelationalTypeMapping?[propertyNames.Length];
+
+      if (entityType is null)
+      {
+         return mappings;
+      }
+
+      for (var i = 0; i < propertyNames.Length; i++)
+      {
+         mappings[i] = entityType.FindProperty(propertyNames[i])?.FindRelationalTypeMapping();
+      }
+
+      return mappings;
    }
 
    private static void WriteInsertHeader(ref BufferWriter<char> writer, in EfCoreBulkTableMapping mapping)
@@ -314,6 +352,7 @@ public sealed class ParameterizedSqlBulkInserter : IEfCoreAuditBulkInserter
       ref BufferWriter<char> writer,
       ref int parameterIndex,
       object? value,
+      RelationalTypeMapping? typeMapping,
       bool isFirst = false)
    {
       if (!isFirst)
@@ -326,9 +365,19 @@ public sealed class ParameterizedSqlBulkInserter : IEfCoreAuditBulkInserter
 
       writer.Write(placeholder);
 
-      var parameter = command.CreateParameter();
-      parameter.ParameterName = sql.GenerateParameterName(rawName);
-      parameter.Value = value ?? DBNull.Value;
+      var parameterName = sql.GenerateParameterName(rawName);
+      DbParameter parameter;
+
+      if (typeMapping is not null)
+      {
+         parameter = typeMapping.CreateParameter(command, parameterName, value);
+      }
+      else
+      {
+         parameter = command.CreateParameter();
+         parameter.ParameterName = parameterName;
+         parameter.Value = value ?? DBNull.Value;
+      }
 
       command.Parameters.Add(parameter);
    }

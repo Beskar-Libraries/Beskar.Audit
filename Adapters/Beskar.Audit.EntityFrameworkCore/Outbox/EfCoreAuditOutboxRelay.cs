@@ -1,3 +1,4 @@
+using System.Globalization;
 using Beskar.Audit.Contracts.Interfaces;
 using Beskar.Audit.EntityFrameworkCore.Entities;
 using Beskar.Audit.EntityFrameworkCore.Internal;
@@ -7,12 +8,13 @@ namespace Beskar.Audit.EntityFrameworkCore.Outbox;
 
 /// <summary>
 /// Polls pending <see cref="AuditOutboxEntity"/> rows and delivers them reliably (at-least-once)
-/// to a downstream <see cref="IAuditSink"/> with exponential backoff and dead-letter handling.
+/// to a downstream <see cref="IAuditSink"/> with exponential backoff, relational lease claiming, and dead-letter handling.
 /// </summary>
 public sealed class EfCoreAuditOutboxRelay<TContext>
    where TContext : DbContext
 {
    private const int MaxStoredErrorLength = 1000;
+   private static readonly TimeSpan DefaultLeaseDuration = TimeSpan.FromSeconds(30);
 
    private readonly IDbContextFactory<TContext> _factory;
    private readonly IAuditSink _targetSink;
@@ -38,9 +40,14 @@ public sealed class EfCoreAuditOutboxRelay<TContext>
       await using var db = await _factory.CreateDbContextAsync(ct).ConfigureAwait(false);
 
       var timeProvider = _options.TimeProvider ?? TimeProvider.System;
-      var nowTicks = timeProvider.GetUtcNow().UtcTicks;
+      var now = timeProvider.GetUtcNow();
+      var nowTicks = now.UtcTicks;
       var batchSize = Math.Max(1, _options.BatchSize);
       var maxAttempts = Math.Max(1, _options.MaxAttempts);
+      var isRelational = db.Database.IsRelational();
+      var leaseUntilTicks = now.UtcTicks > DateTimeOffset.MaxValue.UtcTicks - DefaultLeaseDuration.Ticks
+         ? DateTimeOffset.MaxValue.UtcTicks
+         : (now + DefaultLeaseDuration).UtcTicks;
 
       var pending = await db.Set<AuditOutboxEntity>()
          .Where(o => o.ProcessedAtUtcTicks == null && !o.DeadLettered && o.NextAttemptAtUtcTicks <= nowTicks)
@@ -57,53 +64,95 @@ public sealed class EfCoreAuditOutboxRelay<TContext>
       var processed = 0;
       var failed = 0;
       var deadLettered = 0;
+      var hasStateChanges = false;
 
-      for (var i = 0; i < pending.Count; i++)
+      try
       {
-         var item = pending[i];
-
-         try
+         for (var i = 0; i < pending.Count; i++)
          {
-            if (!EfCoreOutboxJsonCodec.TryDeserialize(item.PayloadLineJson.AsSpan(), out var record) || record is null)
+            var item = pending[i];
+
+            if (isRelational)
             {
-               throw new FormatException($"Corrupt audit outbox JSON for entry {item.AuditEntryId}.");
+               var itemId = item.Id;
+               var expectedNextAttemptTicks = item.NextAttemptAtUtcTicks;
+
+               var claimed = await db.Set<AuditOutboxEntity>()
+                  .Where(o => o.Id == itemId
+                     && o.ProcessedAtUtcTicks == null
+                     && !o.DeadLettered
+                     && o.NextAttemptAtUtcTicks == expectedNextAttemptTicks)
+                  .ExecuteUpdateAsync(
+                     setters => setters.SetProperty(o => o.NextAttemptAtUtcTicks, leaseUntilTicks),
+                     ct)
+                  .ConfigureAwait(false);
+
+               if (claimed == 0)
+               {
+                  db.Entry(item).State = EntityState.Detached;
+                  continue;
+               }
+
+               var nextAttemptProperty = db.Entry(item).Property(static o => o.NextAttemptAtUtcTicks);
+               nextAttemptProperty.CurrentValue = leaseUntilTicks;
+               nextAttemptProperty.OriginalValue = leaseUntilTicks;
+               nextAttemptProperty.IsModified = false;
             }
 
-            await _targetSink.WriteAsync(record, ct).ConfigureAwait(false);
-
-            item.ProcessedAtUtcTicks = timeProvider.GetUtcNow().UtcTicks;
-            item.LastError = null;
-            processed++;
-         }
-         catch (Exception ex) when (ex is not OperationCanceledException)
-         {
-            item.AttemptCount++;
-            item.LastError = ex.Message.Length > MaxStoredErrorLength
-               ? ex.Message[..MaxStoredErrorLength]
-               : ex.Message;
-
-            if (item.AttemptCount >= maxAttempts)
+            try
             {
-               item.DeadLettered = true;
-               deadLettered++;
+               if (!EfCoreOutboxJsonCodec.TryDeserialize(item.PayloadLineJson.AsSpan(), out var record) || record is null)
+               {
+                  throw new FormatException(
+                     string.Create(CultureInfo.InvariantCulture, $"Corrupt audit outbox JSON for entry {item.AuditEntryId}."));
+               }
+
+               await _targetSink.WriteAsync(record, ct).ConfigureAwait(false);
+
+               item.ProcessedAtUtcTicks = timeProvider.GetUtcNow().UtcTicks;
+               item.LastError = null;
+               processed++;
+               hasStateChanges = true;
             }
-            else
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
-               var exponent = Math.Min(item.AttemptCount - 1, 30);
-               var multiplier = 1L << exponent;
-               var rawDelayMs = _options.BaseRetryDelay.TotalMilliseconds * multiplier;
-               var clampedDelayMs = Math.Min(_options.MaxRetryDelay.TotalMilliseconds, Math.Max(0, rawDelayMs));
-               var delay = TimeSpan.FromMilliseconds(clampedDelayMs);
+               item.AttemptCount++;
+               item.LastError = ex.Message.Length > MaxStoredErrorLength
+                  ? ex.Message[..MaxStoredErrorLength]
+                  : ex.Message;
 
-               item.NextAttemptAtUtcTicks = (timeProvider.GetUtcNow() + delay).UtcTicks;
+               if (item.AttemptCount >= maxAttempts)
+               {
+                  item.DeadLettered = true;
+                  deadLettered++;
+               }
+               else
+               {
+                  var exponent = Math.Min(item.AttemptCount - 1, 30);
+                  var multiplier = 1L << exponent;
+                  var rawDelayMs = _options.BaseRetryDelay.TotalMilliseconds * multiplier;
+                  var clampedDelayMs = Math.Min(_options.MaxRetryDelay.TotalMilliseconds, Math.Max(0, rawDelayMs));
+                  var delay = TimeSpan.FromMilliseconds(clampedDelayMs);
+
+                  item.NextAttemptAtUtcTicks = (timeProvider.GetUtcNow() + delay).UtcTicks;
+               }
+
+               failed++;
+               hasStateChanges = true;
+               InvokeDeliveryErrorSafely(ex);
             }
-
-            failed++;
-            _options.OnDeliveryError?.Invoke(ex);
          }
       }
+      catch (OperationCanceledException) when (hasStateChanges)
+      {
+         await db.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
+         throw;
+      }
 
-      await db.SaveChangesAsync(ct).ConfigureAwait(false);
+      if (hasStateChanges)
+      {
+         await db.SaveChangesAsync(ct).ConfigureAwait(false);
+      }
 
       return new EfCoreAuditOutboxBatchResult(processed, failed, deadLettered);
    }
@@ -174,5 +223,24 @@ public sealed class EfCoreAuditOutboxRelay<TContext>
       await db.SaveChangesAsync(ct).ConfigureAwait(false);
 
       return rows.Count;
+   }
+
+   private void InvokeDeliveryErrorSafely(Exception exception)
+   {
+      var callback = _options.OnDeliveryError;
+
+      if (callback is null)
+      {
+         return;
+      }
+
+      try
+      {
+         callback(exception);
+      }
+      catch
+      {
+         // Never let a user error callback discard already-processed outbox items.
+      }
    }
 }
