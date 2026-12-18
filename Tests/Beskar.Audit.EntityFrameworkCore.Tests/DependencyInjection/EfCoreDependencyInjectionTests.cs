@@ -1,4 +1,6 @@
+using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Interfaces;
+using Beskar.Audit.Contracts.Models;
 using Beskar.Audit.DependencyInjection;
 using Beskar.Audit.EntityFrameworkCore.DependencyInjection;
 using Beskar.Audit.EntityFrameworkCore.Interceptors;
@@ -58,5 +60,47 @@ public sealed class EfCoreDependencyInjectionTests
 
       await Assert.That(scope.ServiceProvider.GetRequiredService<IAuditSink>()).IsTypeOf<EfCoreAuditSink<TestAuditDbContext>>();
       await Assert.That(scope.ServiceProvider.GetRequiredService<IAuditReader>()).IsTypeOf<EfCoreAuditReader<TestAuditDbContext>>();
+   }
+
+   [Test]
+   public async Task ScopedSinkAndReaderResolveRecorderAndHydratedReaderWithValidateScopesEnabled()
+   {
+      var dbName = "ef-di-validated-" + Guid.NewGuid().ToString("N");
+      var services = new ServiceCollection();
+
+      services.AddDbContext<TestAuditDbContext>(o => o.UseInMemoryDatabase(dbName));
+      services.AddBeskarAudit()
+         .AddEfCoreScopedSink<TestAuditDbContext>(o => o.AutoSaveChanges = false, registerAsReader: true);
+
+      await using var provider = services.BuildServiceProvider(
+         new ServiceProviderOptions
+         {
+            ValidateScopes = true,
+            ValidateOnBuild = true
+         });
+
+      using var scope = provider.CreateScope();
+      var db = scope.ServiceProvider.GetRequiredService<TestAuditDbContext>();
+      var recorder = scope.ServiceProvider.GetRequiredService<IAuditRecorder>();
+      var hydratedReader = scope.ServiceProvider.GetRequiredService<IAuditHydratedReader>();
+
+      await recorder.RecordRawAsync(
+         eventCode: "scoped.validated",
+         category: "ops",
+         severity: AuditSeverity.Info,
+         scopeType: "guild",
+         scopeId: "g-1",
+         message: "Validated inside scope");
+
+      await db.SaveChangesAsync();
+
+      var page = await hydratedReader.QueryHydratedPageAsync(new AuditQuery
+      {
+         ScopeType = "guild",
+         ScopeId = "g-1"
+      });
+
+      await Assert.That(page.Items.Count).IsEqualTo(1);
+      await Assert.That(page.Items[0].EventCode).IsEqualTo("scoped.validated");
    }
 }

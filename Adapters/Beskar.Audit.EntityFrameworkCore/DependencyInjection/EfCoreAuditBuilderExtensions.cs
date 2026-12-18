@@ -71,6 +71,8 @@ public static class EfCoreAuditBuilderExtensions
          builder.Services.AddScoped<IAuditSink>(static provider =>
             provider.GetRequiredService<EfCoreAuditSink<TContext>>());
 
+         PromoteToScoped(builder.Services, typeof(IAuditRecorder));
+
          if (registerAsReader)
          {
             builder.AddEfCoreReader<TContext>(useDbContextFactory: false);
@@ -119,6 +121,8 @@ public static class EfCoreAuditBuilderExtensions
 
             builder.Services.TryAddScoped<IAuditCheckpointStore>(static provider =>
                provider.GetRequiredService<EfCoreAuditReader<TContext>>());
+
+            PromoteToScoped(builder.Services, typeof(IAuditHydratedReader));
          }
 
          return builder;
@@ -191,6 +195,24 @@ public static class EfCoreAuditBuilderExtensions
             options));
 
          return builder;
+      }
+   }
+
+   private static void PromoteToScoped(IServiceCollection services, Type serviceType)
+   {
+      for (var i = 0; i < services.Count; i++)
+      {
+         var descriptor = services[i];
+
+         if (descriptor.ServiceType != serviceType || descriptor.Lifetime != ServiceLifetime.Singleton)
+         {
+            continue;
+         }
+
+         if (descriptor.ImplementationFactory is not null)
+         {
+            services[i] = ServiceDescriptor.Scoped(serviceType, descriptor.ImplementationFactory);
+         }
       }
    }
 }
