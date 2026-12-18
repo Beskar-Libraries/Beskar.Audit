@@ -10,7 +10,10 @@ This document defines the mandatory coding style, performance, and architecture 
 ## Indentation & Spacing
 * **3-Space Indentation**: Always use exactly **3 spaces** for indentation across C# files and generated source output. Never use tabs or 4 spaces.
 * **Line Endings**: Use LF (`\n`), UTF-8 without BOM, no trailing whitespace, and a final trailing newline (as enforced by `.editorconfig`).
-* **Logical Blocks inside Methods**: Group statements into logical blocks (such as validation/arrange, act, return/assert, and cleanup) separated by a single blank line.
+* **Clean Vertical Spacing & Logical Blocks (No Code Blobs)**: Give code clean visual breathing room by separating distinct conceptual sections with a single blank line — never stack unrelated operations into a dense wall of code:
+   * **General Methods**: Separate guard/validation checks, setup/arrange, distinct processing phases, control-flow blocks (`if`/`for`/`foreach`/`switch`/`try`), cleanup, and `return` statements with a single blank line.
+   * **Fluent & Declarative Builders**: In EF Core `IEntityTypeConfiguration<T>`, DI registrations, and builder chains, separate each distinct concern with a blank line (for example: table mapping, primary key, property configurations — grouped logically when lengthy — relationships/concurrency, and indexes).
+   * **Consistent Rhythm**: Use a single blank line between groups (never multiple consecutive blank lines) and avoid leading/trailing blank lines directly inside `{` or `}`.
 
 ## Code Clarity & C# Language Features
 * **Precise & Self-Explaining**: Code must be expressive, readable, and clean. Type, method, and variable names should clearly state their intent.
