@@ -122,7 +122,7 @@ internal sealed class AuditEventRenderer(SourceProductionContext context) : Code
 
       if (AuditCodeFormattingHelper.HasPersonalDataRecursive(Spec.Properties))
       {
-         writer.WriteLineInterpolated($"var __subjectId = {subjectIdExpression};");
+         writer.WriteLineInterpolated($"string? __subjectId = {subjectIdExpression};");
          writer.WriteLine();
       }
 

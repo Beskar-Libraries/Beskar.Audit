@@ -28,5 +28,12 @@
   <Folder Name="/Generators/">
     <Project Path="Generators/Beskar.Audit.Generator/Beskar.Audit.Generator.csproj" />
   </Folder>
-  <Folder Name="/Tests/" />
+  <Folder Name="/Tests/">
+    <Project Path="Tests/Beskar.Audit.Contracts.Tests/Beskar.Audit.Contracts.Tests.csproj" />
+    <Project Path="Tests/Beskar.Audit.Generator.Tests/Beskar.Audit.Generator.Tests.csproj" />
+    <Project Path="Tests/Beskar.Audit.Tests/Beskar.Audit.Tests.csproj" />
+    <Project Path="Tests/Beskar.Audit.Sinks.Tests/Beskar.Audit.Sinks.Tests.csproj" />
+    <Project Path="Tests/Beskar.Audit.EntityFrameworkCore.Tests/Beskar.Audit.EntityFrameworkCore.Tests.csproj" />
+    <Project Path="Tests/Beskar.Audit.PostgreSql.Tests/Beskar.Audit.PostgreSql.Tests.csproj" />
+  </Folder>
 </Solution>

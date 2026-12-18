@@ -21,14 +21,24 @@ internal static class AuditSinkChainVerifier
          Limit = 0
       };
 
+      var records = new List<AuditRecord>();
+
+      await foreach (var record in reader.QueryAsync(query, ct).ConfigureAwait(false))
+      {
+         records.Add(record);
+      }
+
+      records.Sort(CompareChainOrder);
+
       var expectedSequence = AuditSequenceNumber.First;
       var expectedPrevious = AuditHash.Genesis;
       var lastSequence = AuditSequenceNumber.Genesis;
       var lastHash = AuditHash.Empty;
       var verifiedCount = 0;
 
-      await foreach (var record in reader.QueryAsync(query, ct).ConfigureAwait(false))
+      for (var i = 0; i < records.Count; i++)
       {
+         var record = records[i];
          if (record.Hash.IsEmpty)
          {
             return AuditChainVerificationResult.Failed(
@@ -89,5 +99,17 @@ internal static class AuditSinkChainVerifier
       }
 
       return AuditChainVerificationResult.Valid(verifiedCount, lastSequence, lastHash);
+   }
+
+   private static int CompareChainOrder(AuditRecord left, AuditRecord right)
+   {
+      var sequenceComparison = left.ScopeSequence.Value.CompareTo(right.ScopeSequence.Value);
+
+      if (sequenceComparison != 0)
+      {
+         return sequenceComparison;
+      }
+
+      return AuditQueryMatcher.CompareAscending(left, right);
    }
 }

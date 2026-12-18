@@ -12,6 +12,7 @@ public sealed class InMemoryAuditSubjectKeyStore : IAuditSubjectKeyStore, IDispo
    private const int KeySizeBytes = 32;
 
    private readonly ConcurrentDictionary<string, byte[]> _keys = new(StringComparer.Ordinal);
+   private readonly ConcurrentDictionary<string, byte> _shredded = new(StringComparer.Ordinal);
    private int _disposed;
 
    /// <inheritdoc />
@@ -19,6 +20,11 @@ public sealed class InMemoryAuditSubjectKeyStore : IAuditSubjectKeyStore, IDispo
    {
       ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
       ArgumentException.ThrowIfNullOrWhiteSpace(subjectId);
+
+      if (_shredded.ContainsKey(subjectId))
+      {
+         throw new InvalidOperationException($"Subject '{subjectId}' has already been crypto-shredded.");
+      }
 
       return _keys.GetOrAdd(subjectId, static _ => RandomNumberGenerator.GetBytes(KeySizeBytes));
    }
@@ -44,6 +50,7 @@ public sealed class InMemoryAuditSubjectKeyStore : IAuditSubjectKeyStore, IDispo
 
       if (_keys.TryRemove(subjectId, out var key))
       {
+         _shredded[subjectId] = 1;
          CryptographicOperations.ZeroMemory(key);
          return true;
       }
@@ -66,5 +73,7 @@ public sealed class InMemoryAuditSubjectKeyStore : IAuditSubjectKeyStore, IDispo
             CryptographicOperations.ZeroMemory(key);
          }
       }
+
+      _shredded.Clear();
    }
 }

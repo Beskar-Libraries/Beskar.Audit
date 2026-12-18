@@ -16,4 +16,8 @@
       <PackageReference Include="Npgsql" />
    </ItemGroup>
 
+   <ItemGroup>
+      <InternalsVisibleTo Include="Beskar.Audit.PostgreSql.Tests" />
+   </ItemGroup>
+
 </Project>

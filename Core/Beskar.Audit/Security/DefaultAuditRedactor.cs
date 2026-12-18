@@ -18,7 +18,7 @@ public sealed class DefaultAuditRedactor : IAuditRedactor, IDisposable
    private const string KeyDomainPrefix = "beskar.audit.hash.v1|";
 
    /// <summary>Shared stateless redactor instance using unkeyed SHA-256 hashing.</summary>
-   public static DefaultAuditRedactor Instance { get; } = new();
+   public static DefaultAuditRedactor Instance { get; } = new(isSharedInstance: true);
 
    private readonly byte[]? _hmacKey;
    private readonly bool _isSharedInstance;
@@ -27,8 +27,13 @@ public sealed class DefaultAuditRedactor : IAuditRedactor, IDisposable
 
    /// <summary>Creates a redactor with unkeyed SHA-256 hashing.</summary>
    public DefaultAuditRedactor()
+      : this(isSharedInstance: false)
    {
-      _isSharedInstance = ReferenceEquals(this, Instance);
+   }
+
+   private DefaultAuditRedactor(bool isSharedInstance)
+   {
+      _isSharedInstance = isSharedInstance;
    }
 
    /// <summary>Creates a redactor using a domain-separated 32-byte HMAC-SHA256 key derived from <paramref name="hashSecret"/>.</summary>

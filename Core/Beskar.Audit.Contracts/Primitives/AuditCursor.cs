@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Text;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
@@ -102,7 +103,9 @@ public readonly record struct AuditCursor(long OccurredAtUtcTicks, AuditRecordId
 
       Span<byte> raw = stackalloc byte[RawByteLength];
 
-      if (!Base64Url.TryDecodeFromChars(trimmed, raw, out var bytesWritten) || bytesWritten != RawByteLength)
+      var status = Base64Url.DecodeFromChars(trimmed, raw, out _, out var bytesWritten);
+
+      if (status != OperationStatus.Done || bytesWritten != RawByteLength)
       {
          result = default;
          return false;
