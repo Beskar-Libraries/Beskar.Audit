@@ -1,0 +1,475 @@
+using System.Diagnostics;
+using Beskar.Audit.Context;
+using Beskar.Audit.Contracts.Enums;
+using Beskar.Audit.Contracts.Interfaces;
+using Beskar.Audit.Contracts.Models;
+using Beskar.Audit.Contracts.Primitives;
+using Beskar.Audit.Integrity;
+using Beskar.Audit.Security;
+using Beskar.Audit.Telemetry;
+using Beskar.Memory.Pools;
+
+namespace Beskar.Audit.Recording;
+
+/// <summary>
+/// High-performance, NativeAOT-safe audit recorder executing source-generated UTF-8 serializers,
+/// pooled JSON writers, GDPR crypto-shredding protectors, ambient enrichers, hash chaining, and telemetry.
+/// </summary>
+public sealed class AuditRecorder : IAuditRecorder
+{
+   private static readonly ReadOnlyMemory<byte> EmptyJsonObjectUtf8 = "{}"u8.ToArray();
+
+   private static readonly DisposableObjectPool<AuditJsonBufferState> JsonBufferPool = new(
+      new ObjectPoolOptions<AuditJsonBufferState>
+      {
+         FactoryFunc = static () => new AuditJsonBufferState(),
+         ReturnFunc = static state => state.TryReset(),
+         MaxSize = 128
+      });
+
+   private readonly IAuditSink _sink;
+   private readonly AuditRecorderOptions _options;
+   private readonly IAuditRedactor _redactor;
+   private readonly IAuditPersonalDataProtector? _protector;
+   private readonly IAuditContextEnricher[] _enrichers;
+   private readonly IAuditHasher _hasher;
+   private readonly IAuditHashStateStore _hashStore;
+   private readonly AuditMetrics _metrics;
+   private readonly Lock _hashLock = new();
+
+   /// <summary>Creates a new <see cref="AuditRecorder"/> backed by <paramref name="sink"/>.</summary>
+   public AuditRecorder(
+      IAuditSink sink,
+      AuditRecorderOptions? options = null,
+      IAuditRedactor? redactor = null,
+      IEnumerable<IAuditContextEnricher>? enrichers = null,
+      IAuditHasher? hasher = null,
+      IAuditHashStateStore? hashStateStore = null,
+      IAuditPersonalDataProtector? personalDataProtector = null,
+      AuditMetrics? metrics = null)
+   {
+      _sink = sink ?? throw new ArgumentNullException(nameof(sink));
+      _options = options ?? new AuditRecorderOptions();
+      _redactor = redactor ?? DefaultAuditRedactor.Instance;
+      _protector = personalDataProtector;
+      _enrichers = MaterializeEnrichers(enrichers);
+      _hasher = hasher ?? Sha256AuditHasher.Instance;
+      _hashStore = hashStateStore ?? new InMemoryAuditHashStateStore();
+      _metrics = metrics ?? AuditMetrics.Shared;
+   }
+
+   /// <inheritdoc />
+   public ValueTask<AuditRecord> RecordAsync<TEvent>(
+      in TEvent auditEvent,
+      AuditExtraFieldsAction? extraFields = null,
+      AuditSeverity? severityOverride = null,
+      CancellationToken ct = default)
+      where TEvent : IAuditEvent<TEvent>
+   {
+      var startTimestamp = Stopwatch.GetTimestamp();
+      var context = ResolveContext(out var activeOperation);
+      var metadata = auditEvent.ExtractMetadata();
+      var payloadUtf8 = SerializePayloadUtf8(in auditEvent, _redactor, _protector);
+      var extraUtf8 = SerializeExtraFieldsUtf8(extraFields);
+      var language = context.Language ?? _options.DefaultLanguage;
+      var message = string.IsNullOrEmpty(language)
+         ? auditEvent.FormatMessage(_redactor)
+         : auditEvent.FormatMessage(language, _redactor);
+
+      var record = CreateRecord(
+         eventCode: TEvent.EventCode,
+         eventVersion: TEvent.EventVersion,
+         category: TEvent.EventCategory,
+         severity: severityOverride ?? TEvent.DefaultSeverity,
+         scopeType: metadata.ScopeType,
+         scopeId: metadata.ScopeId,
+         actorId: metadata.ActorId,
+         targetId: metadata.TargetId,
+         subjectId: metadata.SubjectId,
+         message: message,
+         payloadUtf8: payloadUtf8,
+         extraUtf8: extraUtf8,
+         in context,
+         activeOperation);
+
+      return WriteAndTrackAsync(record, startTimestamp, ct);
+   }
+
+   /// <inheritdoc />
+   public ValueTask<AuditRecord?> RecordDiffAsync<TDiff>(
+      string? scopeType,
+      string? scopeId,
+      string? actorId,
+      string? targetId,
+      in TDiff before,
+      in TDiff after,
+      AuditExtraFieldsAction? extraFields = null,
+      string? message = null,
+      bool recordWhenUnchanged = false,
+      string? subjectId = null,
+      CancellationToken ct = default)
+      where TDiff : IAuditDiffable<TDiff>
+   {
+      var startTimestamp = Stopwatch.GetTimestamp();
+      var effectiveSubject = subjectId ?? targetId ?? actorId;
+      var changedCount = 0;
+      ReadOnlyMemory<byte> payloadUtf8;
+
+      using (var rental = JsonBufferPool.Rent())
+      {
+         var state = rental.Value;
+         var writer = state.Writer;
+
+         writer.WriteStartObject();
+         writer.WritePropertyName("changes"u8);
+         writer.WriteStartObject();
+         changedCount = TDiff.WriteDiffJson(writer, in before, in after, _redactor, _protector, effectiveSubject);
+         writer.WriteEndObject();
+         writer.WriteNumber("changedCount"u8, changedCount);
+         writer.WriteEndObject();
+         writer.Flush();
+
+         if (changedCount == 0 && !recordWhenUnchanged)
+         {
+            return ValueTask.FromResult<AuditRecord?>(null);
+         }
+
+         payloadUtf8 = state.Buffer.WrittenSpan.ToArray();
+      }
+
+      var context = ResolveContext(out var activeOperation);
+      var extraUtf8 = SerializeExtraFieldsUtf8(extraFields);
+      var effectiveScopeType = scopeType ?? TDiff.DefaultScopeType ?? TDiff.DiffCategory;
+      var effectiveMessage = message ?? $"{TDiff.DiffEventCode} ({changedCount} field(s) changed)";
+
+      var record = CreateRecord(
+         eventCode: TDiff.DiffEventCode,
+         eventVersion: TDiff.DiffEventVersion,
+         category: TDiff.DiffCategory,
+         severity: TDiff.DiffSeverity,
+         scopeType: effectiveScopeType,
+         scopeId: scopeId,
+         actorId: actorId,
+         targetId: targetId,
+         subjectId: effectiveSubject,
+         message: effectiveMessage,
+         payloadUtf8: payloadUtf8,
+         extraUtf8: extraUtf8,
+         in context,
+         activeOperation);
+
+      return WriteAndTrackNullableAsync(record, startTimestamp, ct);
+   }
+
+   /// <inheritdoc />
+   public ValueTask<AuditRecord> RecordRawAsync(
+      string eventCode,
+      string? scopeType = null,
+      string? scopeId = null,
+      string? actorId = null,
+      string? targetId = null,
+      AuditExtraFieldsAction? fields = null,
+      string? message = null,
+      AuditSeverity severity = AuditSeverity.Info,
+      string? category = null,
+      CancellationToken ct = default)
+   {
+      ArgumentException.ThrowIfNullOrWhiteSpace(eventCode);
+
+      var startTimestamp = Stopwatch.GetTimestamp();
+      var context = ResolveContext(out var activeOperation);
+      var resolvedCategory = !string.IsNullOrWhiteSpace(category)
+         ? category
+         : ExtractCategory(eventCode);
+
+      var payloadUtf8 = SerializeExtraFieldsUtf8(fields);
+
+      if (payloadUtf8.IsEmpty)
+      {
+         payloadUtf8 = EmptyJsonObjectUtf8;
+      }
+
+      var record = CreateRecord(
+         eventCode: eventCode,
+         eventVersion: 1,
+         category: resolvedCategory,
+         severity: severity,
+         scopeType: scopeType ?? resolvedCategory,
+         scopeId: scopeId,
+         actorId: actorId,
+         targetId: targetId,
+         subjectId: null,
+         message: message,
+         payloadUtf8: payloadUtf8,
+         extraUtf8: ReadOnlyMemory<byte>.Empty,
+         in context,
+         activeOperation);
+
+      return WriteAndTrackAsync(record, startTimestamp, ct);
+   }
+
+   /// <inheritdoc />
+   public IAuditOperationScope BeginOperation(
+      string operationName,
+      string? scopeType = null,
+      string? scopeId = null,
+      string? actorId = null,
+      string? targetId = null,
+      string? category = null,
+      AuditSeverity severity = AuditSeverity.Info)
+      => new AuditOperationScope(
+         this,
+         operationName,
+         scopeType,
+         scopeId,
+         actorId,
+         targetId,
+         category,
+         severity,
+         _options.EnableTracing,
+         _options.TimeProvider);
+
+   private AuditContextData ResolveContext(out AuditOperationScope? activeOperation)
+   {
+      AuditContextData context = default;
+
+      for (var i = 0; i < _enrichers.Length; i++)
+      {
+         _enrichers[i].Enrich(ref context);
+      }
+
+      activeOperation = AuditOperationScope.Current;
+      var ambient = AuditAmbientContext.Current;
+
+      if (activeOperation is not null)
+      {
+         context.OperationId ??= activeOperation.OperationId;
+         context.CorrelationId ??= ambient.CorrelationId ?? activeOperation.OperationId.Value.ToString("N");
+         context.ActorId ??= ambient.ActorId ?? activeOperation.ActorId;
+      }
+      else
+      {
+         context.OperationId ??= ambient.OperationId;
+         context.CorrelationId ??= ambient.CorrelationId;
+         context.ActorId ??= ambient.ActorId;
+      }
+
+      context.TraceId ??= ambient.TraceId;
+      context.ClientIp ??= ambient.ClientIp;
+      context.UserAgent ??= ambient.UserAgent;
+      context.Language ??= ambient.Language;
+
+      return context;
+   }
+
+   private AuditRecord CreateRecord(
+      string eventCode,
+      int eventVersion,
+      string category,
+      AuditSeverity severity,
+      string? scopeType,
+      string? scopeId,
+      string? actorId,
+      string? targetId,
+      string? subjectId,
+      string? message,
+      ReadOnlyMemory<byte> payloadUtf8,
+      ReadOnlyMemory<byte> extraUtf8,
+      in AuditContextData context,
+      AuditOperationScope? activeOperation)
+   {
+      activeOperation?.IncrementChildCount();
+
+      var resolvedActor = string.IsNullOrEmpty(actorId) ? context.ActorId : actorId;
+      var nowUtc = _options.TimeProvider.GetUtcNow();
+      var recordId = AuditRecordId.NewId(nowUtc);
+
+      var draft = new AuditRecord
+      {
+         Id = recordId,
+         OccurredAtUtc = nowUtc,
+         EventCode = eventCode,
+         EventVersion = eventVersion,
+         Category = category,
+         Severity = severity,
+         ScopeType = scopeType,
+         ScopeId = scopeId,
+         ActorId = resolvedActor,
+         TargetId = targetId,
+         SubjectId = subjectId,
+         Message = message,
+         PayloadUtf8 = payloadUtf8,
+         ExtraUtf8 = extraUtf8,
+         TraceId = context.TraceId,
+         CorrelationId = context.CorrelationId,
+         OperationId = context.OperationId,
+         ClientIp = context.ClientIp,
+         UserAgent = context.UserAgent
+      };
+
+      if (_options.HashChainMode != AuditHashChainMode.InRecorder)
+      {
+         return draft;
+      }
+
+      var scopeKey = draft.ScopeKey;
+
+      using (_hashLock.EnterScope())
+      {
+         var head = _hashStore.GetHead(scopeKey);
+         var nextSequence = head.HasValue ? head.Value.LastSequence.Next() : AuditSequenceNumber.First;
+         var previousHash = head.HasValue ? head.Value.LastHash : AuditHash.Genesis;
+
+         var hash = _hasher.ComputeRecordHash(draft, nextSequence, previousHash);
+         _hashStore.SetHead(scopeKey, new AuditChainHead(nextSequence, hash));
+
+         return draft.WithChainStamp(nextSequence, previousHash, hash);
+      }
+   }
+
+   private ValueTask<AuditRecord> WriteAndTrackAsync(
+      AuditRecord record,
+      long startTimestamp,
+      CancellationToken ct)
+   {
+      var activity = _options.EnableTracing
+         ? AuditActivitySource.StartRecordActivity(record.EventCode, record.Severity, record.ScopeType, record.ScopeId)
+         : null;
+
+      ValueTask writeTask;
+
+      try
+      {
+         writeTask = _sink.WriteAsync(record, ct);
+      }
+      catch
+      {
+         _metrics.RecordSinkError("root");
+         activity?.Dispose();
+         throw;
+      }
+
+      if (writeTask.IsCompletedSuccessfully)
+      {
+         _metrics.RecordEvent(record.EventCode, record.Severity, Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+         activity?.Dispose();
+         return ValueTask.FromResult(record);
+      }
+
+      return AwaitWriteAsync(writeTask, record, startTimestamp, _metrics, activity);
+
+      static async ValueTask<AuditRecord> AwaitWriteAsync(
+         ValueTask pending,
+         AuditRecord rec,
+         long ts,
+         AuditMetrics metrics,
+         Activity? act)
+      {
+         try
+         {
+            await pending.ConfigureAwait(false);
+            metrics.RecordEvent(rec.EventCode, rec.Severity, Stopwatch.GetElapsedTime(ts).TotalMilliseconds);
+            return rec;
+         }
+         catch
+         {
+            metrics.RecordSinkError("root");
+            throw;
+         }
+         finally
+         {
+            act?.Dispose();
+         }
+      }
+   }
+
+   private ValueTask<AuditRecord?> WriteAndTrackNullableAsync(
+      AuditRecord record,
+      long startTimestamp,
+      CancellationToken ct)
+   {
+      var pending = WriteAndTrackAsync(record, startTimestamp, ct);
+
+      if (pending.IsCompletedSuccessfully)
+      {
+         return ValueTask.FromResult<AuditRecord?>(pending.Result);
+      }
+
+      return AwaitNullableAsync(pending);
+
+      static async ValueTask<AuditRecord?> AwaitNullableAsync(ValueTask<AuditRecord> inner)
+         => await inner.ConfigureAwait(false);
+   }
+
+   private static ReadOnlyMemory<byte> SerializePayloadUtf8<TEvent>(
+      in TEvent auditEvent,
+      IAuditRedactor redactor,
+      IAuditPersonalDataProtector? protector)
+      where TEvent : IAuditEvent<TEvent>
+   {
+      using var rental = JsonBufferPool.Rent();
+      var state = rental.Value;
+      var writer = state.Writer;
+
+      writer.WriteStartObject();
+      auditEvent.WritePayloadJson(writer, redactor, protector);
+      writer.WriteEndObject();
+      writer.Flush();
+
+      return state.Buffer.WrittenSpan.ToArray();
+   }
+
+   private static ReadOnlyMemory<byte> SerializeExtraFieldsUtf8(AuditExtraFieldsAction? action)
+   {
+      if (action is null)
+      {
+         return ReadOnlyMemory<byte>.Empty;
+      }
+
+      using var rental = JsonBufferPool.Rent();
+      var state = rental.Value;
+      var writer = state.Writer;
+
+      writer.WriteStartObject();
+      var extraWriter = new AuditExtraFieldsWriter(writer);
+      action(ref extraWriter);
+      writer.WriteEndObject();
+      writer.Flush();
+
+      return extraWriter.Count == 0
+         ? ReadOnlyMemory<byte>.Empty
+         : state.Buffer.WrittenSpan.ToArray();
+   }
+
+   private static string ExtractCategory(string eventCode)
+   {
+      var dotIndex = eventCode.IndexOf('.');
+      return dotIndex > 0 ? eventCode[..dotIndex] : eventCode;
+   }
+
+   private static IAuditContextEnricher[] MaterializeEnrichers(IEnumerable<IAuditContextEnricher>? enrichers)
+   {
+      if (enrichers is null)
+      {
+         return [];
+      }
+
+      if (enrichers is IAuditContextEnricher[] array)
+      {
+         return array.Length == 0 ? [] : [.. array];
+      }
+
+      var list = new List<IAuditContextEnricher>();
+
+      foreach (var enricher in enrichers)
+      {
+         // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
+         if (enricher is not null)
+         {
+            list.Add(enricher);
+         }
+      }
+
+      return list.Count == 0 ? [] : [.. list];
+   }
+}
