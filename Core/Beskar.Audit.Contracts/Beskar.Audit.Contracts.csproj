@@ -10,8 +10,8 @@
 
    <ItemGroup>
       <PackageReference Include="Beskar.Memory" />
-      <PackageReference Include="Beskar.Memory.Code.EnumGenerator" />
-      <PackageReference Include="Beskar.Memory.Code.TypeIdGenerator" />
+      <PackageReference Include="Beskar.Memory.Code.EnumGenerator" PrivateAssets="analyzers" />
+      <PackageReference Include="Beskar.Memory.Code.TypeIdGenerator" PrivateAssets="analyzers" />
    </ItemGroup>
 
 </Project>
