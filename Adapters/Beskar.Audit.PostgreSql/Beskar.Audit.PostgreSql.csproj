@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <Title>Beskar.Audit.PostgreSql</Title>
+      <Description>Native high-throughput PostgreSQL audit sink (binary COPY) and query store adapter backed by Npgsql for Beskar.Audit.</Description>
+      <IsPackable>true</IsPackable>
+      <IsAotCompatible>true</IsAotCompatible>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Audit.Contracts\Beskar.Audit.Contracts.csproj" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Beskar.Memory" />
+      <PackageReference Include="Npgsql" />
+   </ItemGroup>
+
+</Project>

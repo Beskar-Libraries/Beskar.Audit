@@ -4,6 +4,7 @@
     <File Path=".gitattributes" />
     <File Path=".gitignore" />
     <File Path="CODE_OF_CONDUCT.md" />
+    <File Path="CodeStyle.md" />
     <File Path="CONTRIBUTING.md" />
     <File Path="Directory.Build.props" />
     <File Path="Directory.Packages.props" />
@@ -13,4 +14,19 @@
     <File Path="README.md" />
     <File Path="SECURITY.md" />
   </Folder>
+  <Folder Name="/Adapters/">
+    <Project Path="Adapters/Beskar.Audit.EntityFrameworkCore/Beskar.Audit.EntityFrameworkCore.csproj" />
+    <Project Path="Adapters/Beskar.Audit.PostgreSql/Beskar.Audit.PostgreSql.csproj" />
+  </Folder>
+  <Folder Name="/Core/">
+    <Project Path="Core/Beskar.Audit.Contracts/Beskar.Audit.Contracts.csproj" />
+    <Project Path="Core/Beskar.Audit.Sinks/Beskar.Audit.Sinks.csproj" />
+    <Project Path="Core/Beskar.Audit/Beskar.Audit.csproj" />
+  </Folder>
+  <Folder Name="/Documentation/" />
+  <Folder Name="/Examples/" />
+  <Folder Name="/Generators/">
+    <Project Path="Generators/Beskar.Audit.Generator/Beskar.Audit.Generator.csproj" />
+  </Folder>
+  <Folder Name="/Tests/" />
 </Solution>

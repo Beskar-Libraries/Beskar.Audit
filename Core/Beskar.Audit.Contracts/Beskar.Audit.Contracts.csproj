@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <Title>Beskar.Audit.Contracts</Title>
+      <Description>Core contracts, attributes, models, and abstractions for the Beskar.Audit framework.</Description>
+      <IsPackable>true</IsPackable>
+      <IsAotCompatible>true</IsAotCompatible>
+      <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Beskar.Memory" />
+      <PackageReference Include="Beskar.Memory.Code.EnumGenerator" />
+      <PackageReference Include="Beskar.Memory.Code.TypeIdGenerator" />
+   </ItemGroup>
+
+</Project>

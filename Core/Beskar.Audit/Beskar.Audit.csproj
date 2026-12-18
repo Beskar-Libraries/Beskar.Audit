@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <Title>Beskar.Audit</Title>
+      <Description>High-performance, zero-reflection, source-generated enterprise audit framework with cryptographic hash-chaining, localization, and pluggable sinks backed by Beskar.Memory.</Description>
+      <IsPackable>true</IsPackable>
+      <IsAotCompatible>true</IsAotCompatible>
+      <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\Beskar.Audit.Contracts\Beskar.Audit.Contracts.csproj" />
+      <ProjectReference Include="..\Beskar.Audit.Sinks\Beskar.Audit.Sinks.csproj" />
+      <ProjectReference Include="..\..\Generators\Beskar.Audit.Generator\Beskar.Audit.Generator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Beskar.Memory" />
+   </ItemGroup>
+
+   <PropertyGroup>
+      <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);PackAnalyzer</TargetsForTfmSpecificContentInPackage>
+   </PropertyGroup>
+
+   <Target Name="PackAnalyzer">
+      <ItemGroup>
+         <TfmSpecificPackageFile Include="..\..\Generators\Beskar.Audit.Generator\bin\$(Configuration)\netstandard2.0\Beskar.Audit.Generator.dll" PackagePath="analyzers/dotnet/cs" />
+      </ItemGroup>
+   </Target>
+
+</Project>
