@@ -160,6 +160,8 @@ internal static class PostgresQuerySqlBuilder
          writer.Write(layout.ScopeSequence);
          writer.Write(" DESC, ");
          writer.Write(layout.OccurredAtUtcTicks);
+         writer.Write(" DESC, ");
+         writer.Write(layout.Id);
          writer.Write(" DESC LIMIT 1");
 
          command.CommandText = writer.WrittenSpan.ToString();
@@ -210,13 +212,13 @@ internal static class PostgresQuerySqlBuilder
       {
          writer.Write("DELETE FROM ");
          writer.Write(layout.QualifiedEntriesTable);
-         writer.Write(" WHERE ");
+         writer.Write(" WHERE LOWER(");
          writer.Write(layout.Category);
-         writer.Write(" = @p_cat AND ");
+         writer.Write(") = @p_cat AND ");
          writer.Write(layout.OccurredAtUtcTicks);
          writer.Write(" < @p_cutoff");
 
-         command.Parameters.Add(new NpgsqlParameter<string>("p_cat", category));
+         command.Parameters.Add(new NpgsqlParameter<string>("p_cat", category.ToLowerInvariant()));
          command.Parameters.Add(new NpgsqlParameter<long>("p_cutoff", cutoffTicks));
 
          AppendLegalHoldExclusions(ref writer, command, layout, legalHolds);
@@ -254,11 +256,18 @@ internal static class PostgresQuerySqlBuilder
 
          if (overriddenCategories.Length > 0)
          {
-            writer.Write(" AND NOT (");
-            writer.Write(layout.Category);
-            writer.Write(" = ANY(@p_excluded_cats))");
+            var normalizedCategories = new string[overriddenCategories.Length];
 
-            var param = new NpgsqlParameter<string[]>("p_excluded_cats", overriddenCategories)
+            for (var i = 0; i < overriddenCategories.Length; i++)
+            {
+               normalizedCategories[i] = overriddenCategories[i].ToLowerInvariant();
+            }
+
+            writer.Write(" AND NOT (LOWER(");
+            writer.Write(layout.Category);
+            writer.Write(") = ANY(@p_excluded_cats))");
+
+            var param = new NpgsqlParameter<string[]>("p_excluded_cats", normalizedCategories)
             {
                NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text
             };
@@ -386,19 +395,19 @@ internal static class PostgresQuerySqlBuilder
 
          writer.Write("((");
          writer.Write(layout.Message);
-         writer.Write(" IS NOT NULL AND STRPOS(");
+         writer.Write(" IS NOT NULL AND STRPOS(LOWER(");
          writer.Write(layout.Message);
-         writer.Write(", @p_search) > 0) OR STRPOS(");
+         writer.Write("), @p_search) > 0) OR STRPOS(LOWER(");
          writer.Write(layout.EventCode);
-         writer.Write(", @p_search) > 0 OR STRPOS(");
+         writer.Write("), @p_search) > 0 OR STRPOS(LOWER(");
          writer.Write(layout.PayloadJson);
-         writer.Write(", @p_search) > 0 OR (");
+         writer.Write("), @p_search) > 0 OR (");
          writer.Write(layout.ExtraJson);
-         writer.Write(" IS NOT NULL AND STRPOS(");
+         writer.Write(" IS NOT NULL AND STRPOS(LOWER(");
          writer.Write(layout.ExtraJson);
-         writer.Write(", @p_search) > 0))");
+         writer.Write("), @p_search) > 0))");
 
-         command.Parameters.Add(new NpgsqlParameter<string>("p_search", query.SearchText));
+         command.Parameters.Add(new NpgsqlParameter<string>("p_search", query.SearchText.ToLowerInvariant()));
       }
 
       return hasWhere;
@@ -459,11 +468,11 @@ internal static class PostgresQuerySqlBuilder
 
          if (string.IsNullOrEmpty(hold.ScopeType))
          {
-            writer.Write(" AND NOT (");
+            writer.Write(" AND (");
             writer.Write(layout.ScopeType);
-            writer.Write(" IS NULL AND ");
+            writer.Write(" IS NOT NULL OR ");
             writer.Write(layout.ScopeId);
-            writer.Write(" = @");
+            writer.Write(" IS DISTINCT FROM @");
             writer.Write(idParamName);
             writer.Add(')');
 
@@ -473,13 +482,13 @@ internal static class PostgresQuerySqlBuilder
          {
             var typeParamName = string.Create(CultureInfo.InvariantCulture, $"p_hold_st_{i}");
 
-            writer.Write(" AND NOT (");
+            writer.Write(" AND (");
             writer.Write(layout.ScopeType);
-            writer.Write(" = @");
+            writer.Write(" IS DISTINCT FROM @");
             writer.Write(typeParamName);
-            writer.Write(" AND ");
+            writer.Write(" OR ");
             writer.Write(layout.ScopeId);
-            writer.Write(" = @");
+            writer.Write(" IS DISTINCT FROM @");
             writer.Write(idParamName);
             writer.Add(')');
 

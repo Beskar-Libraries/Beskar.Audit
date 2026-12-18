@@ -98,13 +98,16 @@ public sealed class PostgresPagingAndChainHelperTests
          null,
          hasher)).Throws<ArgumentOutOfRangeException>();
 
-      await Assert.That(async () => await PostgresChainVerificationHelper.VerifyRangeAsync(
-         ToAsync([r1]),
+      var defaultHasherValid = await PostgresChainVerificationHelper.VerifyRangeAsync(
+         ToAsync([r1, r2]),
          AuditSequenceNumber.First,
          AuditHash.Genesis,
          cp2,
          hmacSigner,
-         hasher: null)).Throws<InvalidOperationException>();
+         hasher: null);
+
+      await Assert.That(defaultHasherValid.IsValid).IsTrue();
+      await Assert.That(defaultHasherValid.VerifiedCount).IsEqualTo(2);
 
       var badSig = await PostgresChainVerificationHelper.VerifyRangeAsync(ToAsync([r1]), AuditSequenceNumber.First, AuditHash.Genesis, cp2, wrongKeySigner, hasher);
       await Assert.That(badSig.FailureReason).IsEqualTo(AuditChainFailureReason.InvalidSignature);

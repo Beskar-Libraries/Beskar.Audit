@@ -57,7 +57,7 @@ public sealed class PostgresQuerySqlBuilderTests
       await Assert.That(selectCmd.CommandText).Contains("\"OccurredAtUtcTicks\" >= @p_from");
       await Assert.That(selectCmd.CommandText).Contains("\"OccurredAtUtcTicks\" <= @p_to");
       await Assert.That(selectCmd.CommandText).Contains("\"EventCode\" = ANY(@p_codes)");
-      await Assert.That(selectCmd.CommandText).Contains("STRPOS(\"Message\", @p_search) > 0");
+      await Assert.That(selectCmd.CommandText).Contains("STRPOS(LOWER(\"Message\"), @p_search) > 0");
       await Assert.That(selectCmd.CommandText).Contains("(\"OccurredAtUtcTicks\", \"Id\") > (@c_ticks, @c_id)");
       await Assert.That(selectCmd.CommandText).Contains("ORDER BY \"OccurredAtUtcTicks\" ASC, \"Id\" ASC");
       await Assert.That(selectCmd.CommandText).Contains("LIMIT @p_limit");
@@ -114,7 +114,7 @@ public sealed class PostgresQuerySqlBuilderTests
 
       using var latestHash = new NpgsqlCommand();
       PostgresQuerySqlBuilder.PopulateLatestHashedEntryCommand(latestHash, layout, new AuditScopeKey("guild", "g-1"));
-      await Assert.That(latestHash.CommandText).Contains("\"Hash\" IS NOT NULL ORDER BY \"ScopeSequence\" DESC, \"OccurredAtUtcTicks\" DESC LIMIT 1");
+      await Assert.That(latestHash.CommandText).Contains("\"Hash\" IS NOT NULL ORDER BY \"ScopeSequence\" DESC, \"OccurredAtUtcTicks\" DESC, \"Id\" DESC LIMIT 1");
 
       using var countHashed = new NpgsqlCommand();
       PostgresQuerySqlBuilder.PopulateCountHashedEntriesCommand(countHashed, layout, new AuditScopeKey("guild", "g-1"));
@@ -131,16 +131,16 @@ public sealed class PostgresQuerySqlBuilderTests
       using var categoryPurge = new NpgsqlCommand();
       PostgresQuerySqlBuilder.PopulateCategoryPurgeCommand(categoryPurge, layout, "billing", cutoffTicks: 123456L, holds);
 
-      await Assert.That(categoryPurge.CommandText).Contains("DELETE FROM \"AuditLogs\" WHERE \"Category\" = @p_cat AND \"OccurredAtUtcTicks\" < @p_cutoff");
-      await Assert.That(categoryPurge.CommandText).Contains("AND NOT (\"ScopeType\" = @p_hold_st_0 AND \"ScopeId\" = @p_hold_si_0)");
-      await Assert.That(categoryPurge.CommandText).Contains("AND NOT (\"ScopeType\" IS NULL AND \"ScopeId\" = @p_hold_si_1)");
+      await Assert.That(categoryPurge.CommandText).Contains("DELETE FROM \"AuditLogs\" WHERE LOWER(\"Category\") = @p_cat AND \"OccurredAtUtcTicks\" < @p_cutoff");
+      await Assert.That(categoryPurge.CommandText).Contains("AND (\"ScopeType\" IS DISTINCT FROM @p_hold_st_0 OR \"ScopeId\" IS DISTINCT FROM @p_hold_si_0)");
+      await Assert.That(categoryPurge.CommandText).Contains("AND (\"ScopeType\" IS NOT NULL OR \"ScopeId\" IS DISTINCT FROM @p_hold_si_1)");
       await Assert.That(categoryPurge.CommandText).Contains("AND \"ScopeId\" IS NOT NULL");
 
       using var severityPurge = new NpgsqlCommand();
       PostgresQuerySqlBuilder.PopulateSeverityPurgeCommand(severityPurge, layout, AuditSeverity.Info, cutoffTicks: 123456L, ["billing", "legal"], holds);
 
       await Assert.That(severityPurge.CommandText).Contains("\"Severity\" = @p_sev AND \"OccurredAtUtcTicks\" < @p_cutoff");
-      await Assert.That(severityPurge.CommandText).Contains("AND NOT (\"Category\" = ANY(@p_excluded_cats))");
+      await Assert.That(severityPurge.CommandText).Contains("AND NOT (LOWER(\"Category\") = ANY(@p_excluded_cats))");
       await Assert.That(severityPurge.CommandText).Contains("AND \"ScopeId\" IS NOT NULL");
    }
 }

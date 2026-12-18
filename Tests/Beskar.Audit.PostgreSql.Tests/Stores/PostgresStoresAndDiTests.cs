@@ -48,10 +48,9 @@ public sealed class PostgresStoresAndDiTests
          AuditCheckpointAlgorithm.HmacSha256,
          "AAAA");
 
-      await Assert.That(async () => await readerNoHasher.CreateAndStoreCheckpointAsync(scope, signer))
-         .Throws<InvalidOperationException>();
-      await Assert.That(async () => await readerNoHasher.VerifyRangeFromCheckpointAsync(fakeCp, signer))
-         .Throws<InvalidOperationException>();
+      var defaultInvalidStart = await readerNoHasher.VerifyRangeFromCheckpointAsync(fakeCp, signer);
+      await Assert.That(defaultInvalidStart.IsValid).IsFalse();
+      await Assert.That(defaultInvalidStart.FailureReason).IsEqualTo(AuditChainFailureReason.InvalidSignature);
 
       var readerWithHasher = new PostgresAuditReader(dataSource, hasher: Sha256AuditHasher.Instance);
       var invalidStart = await readerWithHasher.VerifyRangeFromCheckpointAsync(fakeCp, signer);

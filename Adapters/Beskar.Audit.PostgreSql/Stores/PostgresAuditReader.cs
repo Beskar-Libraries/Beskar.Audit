@@ -18,7 +18,7 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
 {
    private readonly NpgsqlDataSource _dataSource;
    private readonly PostgresAuditTableLayout _layout;
-   private readonly IAuditHasher? _hasher;
+   private readonly IAuditHasher _hasher;
    private readonly TimeProvider _timeProvider;
 
    private readonly string _insertCheckpointSql;
@@ -36,7 +36,7 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
 
       _dataSource = dataSource;
       _layout = new PostgresAuditTableLayout(options);
-      _hasher = hasher;
+      _hasher = hasher ?? DefaultAuditHasher.Instance;
       _timeProvider = timeProvider ?? TimeProvider.System;
 
       _insertCheckpointSql =
@@ -109,6 +109,7 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
       IAuditCheckpointSigner? checkpointVerifier = null,
       CancellationToken ct = default)
       => PostgresChainVerificationHelper.VerifyRangeAsync(
+         scope,
          QueryChainOrderedAsync(scope, minSequenceExclusive: 0, ct),
          AuditSequenceNumber.First,
          AuditHash.Genesis,
@@ -144,12 +145,6 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
       ArgumentNullException.ThrowIfNull(startCheckpoint);
       ArgumentNullException.ThrowIfNull(checkpointVerifier);
 
-      if (_hasher is null)
-      {
-         throw new InvalidOperationException(
-            "Verifying from a signed checkpoint requires a non-null IAuditHasher instance.");
-      }
-
       if (!PostgresChainVerificationHelper.VerifyCheckpointSignature(startCheckpoint, checkpointVerifier, _hasher))
       {
          return AuditChainVerificationResult.Failed(
@@ -161,7 +156,19 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
             "Start checkpoint cryptographic signature is invalid.");
       }
 
+      if (endCheckpoint is not null && !endCheckpoint.Scope.Equals(startCheckpoint.Scope))
+      {
+         return AuditChainVerificationResult.Failed(
+            0,
+            startCheckpoint.UpToSequence,
+            startCheckpoint.HeadHash,
+            null,
+            AuditChainFailureReason.CheckpointMismatch,
+            "End checkpoint scope does not match start checkpoint scope.");
+      }
+
       return await PostgresChainVerificationHelper.VerifyRangeAsync(
+         startCheckpoint.Scope,
          QueryChainOrderedAsync(startCheckpoint.Scope, startCheckpoint.UpToSequence.Value, ct),
          startCheckpoint.UpToSequence.Next(),
          startCheckpoint.HeadHash,
@@ -182,19 +189,15 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
    {
       ArgumentNullException.ThrowIfNull(signer);
 
-      if (_hasher is null)
-      {
-         throw new InvalidOperationException(
-            "Creating a signed checkpoint requires a non-null IAuditHasher instance.");
-      }
-
       await using var connection = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+      await using var transaction = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
 
       long latestSequence;
       string? latestHashText;
 
       await using (var latestCommand = connection.CreateCommand())
       {
+         latestCommand.Transaction = transaction;
          PostgresQuerySqlBuilder.PopulateLatestHashedEntryCommand(latestCommand, _layout, scope);
 
          await using var reader = await latestCommand.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -216,6 +219,7 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
       if (latestSequence <= 0)
       {
          await using var countCommand = connection.CreateCommand();
+         countCommand.Transaction = transaction;
          PostgresQuerySqlBuilder.PopulateCountHashedEntriesCommand(countCommand, _layout, scope);
 
          var scalar = await countCommand.ExecuteScalarAsync(ct).ConfigureAwait(false);
@@ -230,7 +234,8 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
          _hasher,
          _timeProvider.GetUtcNow());
 
-      await SaveCheckpointCoreAsync(connection, checkpoint, ct).ConfigureAwait(false);
+      await SaveCheckpointCoreAsync(connection, transaction, checkpoint, ct).ConfigureAwait(false);
+      await transaction.CommitAsync(ct).ConfigureAwait(false);
 
       return checkpoint;
    }
@@ -241,7 +246,7 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
       ArgumentNullException.ThrowIfNull(checkpoint);
 
       await using var connection = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
-      await SaveCheckpointCoreAsync(connection, checkpoint, ct).ConfigureAwait(false);
+      await SaveCheckpointCoreAsync(connection, transaction: null, checkpoint, ct).ConfigureAwait(false);
    }
 
    /// <inheritdoc />
@@ -298,17 +303,17 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
       var totalDeleted = 0L;
 
       await using var connection = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+      await using var transaction = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
 
       foreach (var entry in policy.CategoryRetention)
       {
-         if (entry.Value <= TimeSpan.Zero)
+         if (!TryComputeCutoffTicks(now, entry.Value, out var cutoffTicks))
          {
             continue;
          }
 
-         var cutoffTicks = (now - entry.Value).UtcTicks;
-
          await using var command = connection.CreateCommand();
+         command.Transaction = transaction;
          PostgresQuerySqlBuilder.PopulateCategoryPurgeCommand(command, _layout, entry.Key, cutoffTicks, holds);
 
          totalDeleted += await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -323,14 +328,13 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
             ? configuredTtl
             : policy.DefaultRetention;
 
-         if (ttl <= TimeSpan.Zero)
+         if (!TryComputeCutoffTicks(now, ttl, out var cutoffTicks))
          {
             continue;
          }
 
-         var cutoffTicks = (now - ttl).UtcTicks;
-
          await using var command = connection.CreateCommand();
+         command.Transaction = transaction;
          PostgresQuerySqlBuilder.PopulateSeverityPurgeCommand(
             command,
             _layout,
@@ -341,6 +345,8 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
 
          totalDeleted += await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
       }
+
+      await transaction.CommitAsync(ct).ConfigureAwait(false);
 
       return totalDeleted;
    }
@@ -365,10 +371,11 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
 
    private async ValueTask SaveCheckpointCoreAsync(
       NpgsqlConnection connection,
+      NpgsqlTransaction? transaction,
       AuditCheckpoint checkpoint,
       CancellationToken ct)
    {
-      await using var command = new NpgsqlCommand(_insertCheckpointSql, connection);
+      await using var command = new NpgsqlCommand(_insertCheckpointSql, connection, transaction);
 
       command.Parameters.Add(new NpgsqlParameter<Guid>("p_id", checkpoint.Id.Value));
       command.Parameters.Add(new NpgsqlParameter<string>("p_st", checkpoint.Scope.ScopeType ?? string.Empty));
@@ -385,8 +392,11 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
 
    private static AuditRecord ReadAuditRecord(NpgsqlDataReader reader)
    {
-      var rawSeverity = (AuditSeverity)(byte)reader.GetInt16(6);
-      var severity = rawSeverity.IsFastDefined() ? rawSeverity : AuditSeverity.Info;
+      var rawSeverityValue = reader.GetInt16(6);
+      var severity = rawSeverityValue is >= byte.MinValue and <= byte.MaxValue
+         && ((AuditSeverity)(byte)rawSeverityValue).IsFastDefined()
+         ? (AuditSeverity)(byte)rawSeverityValue
+         : AuditSeverity.Info;
 
       var previousHashText = reader.IsDBNull(20) ? null : reader.GetString(20);
       var hashText = reader.IsDBNull(21) ? null : reader.GetString(21);
@@ -432,7 +442,7 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
       var rawScopeId = reader.GetString(2);
 
       var scopeType = string.IsNullOrEmpty(rawScopeType) ? null : rawScopeType;
-      var scopeId = string.Equals(rawScopeId, AuditScopeKey.GlobalCanonicalValue, StringComparison.Ordinal)
+      var scopeId = scopeType is null && string.Equals(rawScopeId, AuditScopeKey.GlobalCanonicalValue, StringComparison.Ordinal)
          ? null
          : rawScopeId;
 
@@ -453,6 +463,26 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
          reader.GetString(6),
          algorithm,
          reader.GetString(8));
+   }
+
+   private static bool TryComputeCutoffTicks(DateTimeOffset now, TimeSpan ttl, out long cutoffTicks)
+   {
+      if (ttl <= TimeSpan.Zero || ttl == TimeSpan.MaxValue)
+      {
+         cutoffTicks = 0;
+         return false;
+      }
+
+      var availableTicks = now.UtcTicks - DateTimeOffset.MinValue.UtcTicks;
+
+      if (ttl.Ticks > availableTicks)
+      {
+         cutoffTicks = 0;
+         return false;
+      }
+
+      cutoffTicks = now.UtcTicks - ttl.Ticks;
+      return true;
    }
 
    private static AuditScopeKey[] ExtractLegalHolds(AuditRetentionPolicy policy)

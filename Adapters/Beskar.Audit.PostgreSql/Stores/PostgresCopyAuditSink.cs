@@ -48,6 +48,11 @@ public sealed class PostgresCopyAuditSink : IAuditSink
          return;
       }
 
+      for (var i = 0; i < records.Count; i++)
+      {
+         ArgumentNullException.ThrowIfNull(records[i]);
+      }
+
       await using var connection = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
       await using var writer = await connection.BeginBinaryImportAsync(_layout.EntryCopyCommand, ct).ConfigureAwait(false);
 

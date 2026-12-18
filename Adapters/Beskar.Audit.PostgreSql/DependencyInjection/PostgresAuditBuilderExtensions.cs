@@ -28,12 +28,12 @@ public static class PostgresAuditBuilderExtensions
 
          var options = CreateOptions(configure);
 
-         builder.Services.AddSingleton(provider => new PostgresCopyAuditSink(
+         builder.Services.AddSingleton<IAuditSink>(provider => new PostgresCopyAuditSink(
             provider.GetRequiredService<NpgsqlDataSource>(),
             options));
 
-         builder.Services.AddSingleton<IAuditSink>(static provider =>
-            provider.GetRequiredService<PostgresCopyAuditSink>());
+         builder.Services.TryAddSingleton(static provider =>
+            provider.GetServices<IAuditSink>().OfType<PostgresCopyAuditSink>().Last());
 
          if (registerAsReader)
          {
@@ -44,7 +44,7 @@ public static class PostgresAuditBuilderExtensions
       }
 
       /// <summary>
-      /// Registers an <see cref="NpgsqlDataSource"/> for <paramref name="connectionString"/> (if none is already registered)
+      /// Registers an <see cref="NpgsqlDataSource"/> for <paramref name="connectionString"/>
       /// together with <see cref="PostgresCopyAuditSink"/> and optional <see cref="PostgresAuditReader"/>.
       /// </summary>
       public IAuditBuilder AddPostgresCopySink(
@@ -55,9 +55,31 @@ public static class PostgresAuditBuilderExtensions
          ArgumentNullException.ThrowIfNull(builder);
          ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
 
-         builder.Services.TryAddSingleton(_ => NpgsqlDataSource.Create(connectionString));
+         var options = CreateOptions(configure);
+         var dataSourceKey = new object();
 
-         return builder.AddPostgresCopySink(configure, registerAsReader);
+         builder.Services.AddKeyedSingleton(dataSourceKey, (_, _) => NpgsqlDataSource.Create(connectionString));
+         builder.Services.TryAddSingleton(provider => provider.GetRequiredKeyedService<NpgsqlDataSource>(dataSourceKey));
+
+         builder.Services.AddSingleton<IAuditSink>(provider => new PostgresCopyAuditSink(
+            provider.GetRequiredKeyedService<NpgsqlDataSource>(dataSourceKey),
+            options));
+
+         builder.Services.TryAddSingleton(static provider =>
+            provider.GetServices<IAuditSink>().OfType<PostgresCopyAuditSink>().Last());
+
+         if (registerAsReader)
+         {
+            builder.Services.TryAddSingleton(provider => new PostgresAuditReader(
+               provider.GetRequiredKeyedService<NpgsqlDataSource>(dataSourceKey),
+               options,
+               provider.GetService<IAuditHasher>(),
+               provider.GetService<TimeProvider>()));
+
+            RegisterReaderInterfaces(builder.Services);
+         }
+
+         return builder;
       }
 
       /// <summary>
@@ -75,8 +97,8 @@ public static class PostgresAuditBuilderExtensions
          var options = CreateOptions(configure);
          var sink = new PostgresCopyAuditSink(dataSource, options);
 
-         builder.Services.AddSingleton(sink);
          builder.Services.AddSingleton<IAuditSink>(sink);
+         builder.Services.Replace(ServiceDescriptor.Singleton(sink));
 
          if (registerAsReader)
          {

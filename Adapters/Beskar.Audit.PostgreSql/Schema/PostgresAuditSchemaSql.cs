@@ -101,6 +101,10 @@ public static class PostgresAuditSchemaSql
    public static string GetMonthlyPartitionName(string parentTableName, int year, int month)
    {
       ArgumentException.ThrowIfNullOrWhiteSpace(parentTableName);
+      ArgumentOutOfRangeException.ThrowIfLessThan(year, 1);
+      ArgumentOutOfRangeException.ThrowIfGreaterThan(year, 9999);
+      ArgumentOutOfRangeException.ThrowIfLessThan(month, 1);
+      ArgumentOutOfRangeException.ThrowIfGreaterThan(month, 12);
 
       return string.Create(CultureInfo.InvariantCulture, $"{parentTableName}_{year:D4}_{month:D2}");
    }
@@ -157,6 +161,14 @@ public static class PostgresAuditSchemaSql
 
       await using var connection = await dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
 
+      if (!string.IsNullOrWhiteSpace(resolved.Schema)
+         && !string.Equals(resolved.Schema, "public", StringComparison.OrdinalIgnoreCase))
+      {
+         var quotedSchema = PostgresIdentifierFormatter.QuoteIdentifier(resolved.Schema.AsSpan());
+         await using var schemaCommand = new NpgsqlCommand($"CREATE SCHEMA IF NOT EXISTS {quotedSchema};", connection);
+         await schemaCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+      }
+
       await using (var entriesCommand = new NpgsqlCommand(entriesSql, connection))
       {
          await entriesCommand.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -186,7 +198,8 @@ public static class PostgresAuditSchemaSql
          return;
       }
 
-      var cursor = new DateTimeOffset(startMonthUtc.Year, startMonthUtc.Month, 1, 0, 0, 0, TimeSpan.Zero);
+      var utcStart = startMonthUtc.UtcDateTime;
+      var cursor = new DateTimeOffset(utcStart.Year, utcStart.Month, 1, 0, 0, 0, TimeSpan.Zero);
 
       await using var connection = await dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
 
