@@ -1,0 +1,297 @@
+using System.Threading.Channels;
+using Beskar.Audit.Contracts.Interfaces;
+using Beskar.Audit.Contracts.Models;
+using Beskar.Audit.Sinks.Internal;
+
+namespace Beskar.Audit.Sinks.Buffering;
+
+/// <summary>
+/// Non-blocking <see cref="Channel{T}"/>-backed batching sink decoupling hot request paths from I/O latency
+/// with live <see cref="FlushAsync"/> and deterministic <see cref="CompleteAndFlushAsync"/> shutdown draining.
+/// </summary>
+public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
+{
+   private readonly IAuditSink _inner;
+   private readonly BufferedAuditSinkOptions _options;
+   private readonly Channel<AuditRecord> _channel;
+   private readonly CancellationTokenSource _shutdownCts = new();
+   private readonly Lock _flushGate = new();
+   private readonly Task _workerTask;
+
+   private CancellationTokenSource _wakeCts = new();
+   private TaskCompletionSource _progressSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+   private long _enqueuedCount;
+   private long _processedCount;
+   private long _droppedCount;
+   private int _disposed;
+
+   /// <summary>Approximate number of buffered audit records awaiting flush.</summary>
+   public long PendingCount => Math.Max(0, Volatile.Read(ref _enqueuedCount) - Volatile.Read(ref _processedCount));
+
+   /// <summary>Total number of audit records dropped due to bounded buffer overflow.</summary>
+   public long DroppedCount => Volatile.Read(ref _droppedCount);
+
+   /// <summary>Creates a buffered batching sink wrapping <paramref name="inner"/>.</summary>
+   public BufferedAuditSink(IAuditSink inner, BufferedAuditSinkOptions? options = null)
+   {
+      _inner = inner ?? throw new ArgumentNullException(nameof(inner));
+      _options = options ?? new BufferedAuditSinkOptions();
+
+      var capacity = Math.Max(1, _options.BoundedCapacity);
+
+      _channel = Channel.CreateBounded<AuditRecord>(
+         new BoundedChannelOptions(capacity)
+         {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = AuditOverflowPolicyMapper.ToChannelFullMode(_options.OverflowPolicy)
+         },
+         itemDropped: _ =>
+         {
+            Interlocked.Increment(ref _droppedCount);
+            Interlocked.Increment(ref _processedCount);
+            _options.OnDropped?.Invoke(1);
+            SignalProgress();
+         });
+
+      _workerTask = Task.Run(ProcessLoopAsync);
+   }
+
+   /// <inheritdoc />
+   public ValueTask WriteAsync(AuditRecord record, CancellationToken ct = default)
+   {
+      ArgumentNullException.ThrowIfNull(record);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+      Interlocked.Increment(ref _enqueuedCount);
+      return _channel.Writer.WriteAsync(record, ct);
+   }
+
+   /// <inheritdoc />
+   public async ValueTask WriteBatchAsync(IReadOnlyList<AuditRecord> records, CancellationToken ct = default)
+   {
+      ArgumentNullException.ThrowIfNull(records);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+      for (var i = 0; i < records.Count; i++)
+      {
+         Interlocked.Increment(ref _enqueuedCount);
+         await _channel.Writer.WriteAsync(records[i], ct).ConfigureAwait(false);
+      }
+   }
+
+   /// <inheritdoc />
+   public async ValueTask FlushAsync(CancellationToken ct = default)
+   {
+      var target = Volatile.Read(ref _enqueuedCount);
+
+      while (Volatile.Read(ref _processedCount) < target)
+      {
+         Task waitTask;
+
+         using (_flushGate.EnterScope())
+         {
+            if (Volatile.Read(ref _processedCount) >= target || _workerTask.IsCompleted)
+            {
+               break;
+            }
+
+            waitTask = _progressSignal.Task;
+            _wakeCts.Cancel();
+         }
+
+         await waitTask.WaitAsync(ct).ConfigureAwait(false);
+      }
+
+      if (_inner is IAuditFlushableSink flushable)
+      {
+         await flushable.FlushAsync(ct).ConfigureAwait(false);
+      }
+   }
+
+   /// <summary>Completes the channel and awaits draining every buffered record to the inner sink.</summary>
+   public async Task CompleteAndFlushAsync(CancellationToken ct = default)
+   {
+      _channel.Writer.TryComplete();
+      CancelWake();
+      await _workerTask.WaitAsync(ct).ConfigureAwait(false);
+
+      if (_inner is IAuditFlushableSink flushable)
+      {
+         await flushable.FlushAsync(ct).ConfigureAwait(false);
+      }
+   }
+
+   /// <inheritdoc />
+   public async ValueTask DisposeAsync()
+   {
+      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      {
+         return;
+      }
+
+      _channel.Writer.TryComplete();
+      CancelWake();
+
+      try
+      {
+         await _workerTask.ConfigureAwait(false);
+      }
+      finally
+      {
+         await _shutdownCts.CancelAsync();
+         _shutdownCts.Dispose();
+
+         using (_flushGate.EnterScope())
+         {
+            _wakeCts.Dispose();
+         }
+      }
+   }
+
+   private async Task ProcessLoopAsync()
+   {
+      var maxBatchSize = Math.Max(1, _options.MaxBatchSize);
+      var batch = new List<AuditRecord>(maxBatchSize);
+      var reader = _channel.Reader;
+
+      try
+      {
+         while (await reader.WaitToReadAsync(_shutdownCts.Token).ConfigureAwait(false))
+         {
+            batch.Clear();
+            var deadline = DateTime.UtcNow + _options.FlushInterval;
+
+            while (batch.Count < maxBatchSize)
+            {
+               if (reader.TryRead(out var item))
+               {
+                  batch.Add(item);
+                  continue;
+               }
+
+               var remaining = deadline - DateTime.UtcNow;
+
+               if (remaining <= TimeSpan.Zero || batch.Count == 0)
+               {
+                  break;
+               }
+
+               var wakeToken = CaptureWakeToken();
+
+               if (wakeToken.IsCancellationRequested)
+               {
+                  ResetWakeToken();
+                  break;
+               }
+
+               using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token, wakeToken);
+               linkedCts.CancelAfter(remaining);
+
+               try
+               {
+                  if (!await reader.WaitToReadAsync(linkedCts.Token).ConfigureAwait(false))
+                  {
+                     break;
+                  }
+               }
+               catch (OperationCanceledException) when (!_shutdownCts.IsCancellationRequested)
+               {
+                  ResetWakeToken();
+                  break;
+               }
+            }
+
+            if (batch.Count > 0)
+            {
+               await FlushBatchSafeAsync(batch).ConfigureAwait(false);
+            }
+         }
+      }
+      catch (OperationCanceledException)
+      {
+      }
+
+      batch.Clear();
+
+      while (reader.TryRead(out var remainingItem))
+      {
+         batch.Add(remainingItem);
+
+         if (batch.Count >= maxBatchSize)
+         {
+            await FlushBatchSafeAsync(batch).ConfigureAwait(false);
+            batch.Clear();
+         }
+      }
+
+      if (batch.Count > 0)
+      {
+         await FlushBatchSafeAsync(batch).ConfigureAwait(false);
+      }
+
+      SignalProgress();
+   }
+
+   private async Task FlushBatchSafeAsync(List<AuditRecord> batch)
+   {
+      try
+      {
+         await _inner.WriteBatchAsync(batch, CancellationToken.None).ConfigureAwait(false);
+         _options.OnBatchFlushed?.Invoke(batch.Count);
+      }
+      catch (Exception ex)
+      {
+         _options.OnFlushError?.Invoke(ex);
+      }
+      finally
+      {
+         Interlocked.Add(ref _processedCount, batch.Count);
+         SignalProgress();
+      }
+   }
+
+   private CancellationToken CaptureWakeToken()
+   {
+      using (_flushGate.EnterScope())
+      {
+         return _wakeCts.Token;
+      }
+   }
+
+   private void CancelWake()
+   {
+      using (_flushGate.EnterScope())
+      {
+         if (Volatile.Read(ref _disposed) == 0 && !_wakeCts.IsCancellationRequested)
+         {
+            _wakeCts.Cancel();
+         }
+      }
+   }
+
+   private void ResetWakeToken()
+   {
+      using (_flushGate.EnterScope())
+      {
+         if (Volatile.Read(ref _disposed) == 0 && _wakeCts.IsCancellationRequested)
+         {
+            _wakeCts.Dispose();
+            _wakeCts = new CancellationTokenSource();
+         }
+      }
+   }
+
+   private void SignalProgress()
+   {
+      TaskCompletionSource previous;
+
+      using (_flushGate.EnterScope())
+      {
+         previous = _progressSignal;
+         _progressSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+      }
+
+      previous.TrySetResult();
+   }
+}

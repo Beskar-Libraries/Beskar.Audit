@@ -1,0 +1,395 @@
+using System.Threading.Channels;
+using Beskar.Audit.Contracts.Interfaces;
+using Beskar.Audit.Contracts.Models;
+using Beskar.Audit.Contracts.Primitives;
+using Beskar.Audit.Sinks.Internal;
+
+namespace Beskar.Audit.Sinks.Buffering;
+
+/// <summary>
+/// High-throughput multi-core buffered sink partitioning records deterministically by <see cref="AuditScopeKey"/>
+/// across <c>N</c> independent channels, strictly preserving per-scope ordering while scaling flushing
+/// and optional lock-free per-scope hash chaining across CPU cores.
+/// </summary>
+public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
+{
+   private readonly AuditShardState[] _shards;
+   private readonly ShardedBufferedAuditSinkOptions _options;
+   private readonly IAuditHasher? _hasher;
+   private readonly CancellationTokenSource _shutdownCts = new();
+
+   private long _droppedCount;
+   private int _disposed;
+
+   /// <summary>Gets the number of active independent shard workers.</summary>
+   public int ShardCount => _shards.Length;
+
+   /// <summary>Total number of audit records dropped due to shard buffer overflow.</summary>
+   public long DroppedCount => Volatile.Read(ref _droppedCount);
+
+   /// <summary>Creates a sharded buffered sink forwarding all shards to <paramref name="sharedInnerSink"/>.</summary>
+   public ShardedBufferedAuditSink(
+      IAuditSink sharedInnerSink,
+      ShardedBufferedAuditSinkOptions? options = null,
+      IAuditHasher? hasher = null)
+      : this(_ => sharedInnerSink ?? throw new ArgumentNullException(nameof(sharedInnerSink)), options, hasher)
+   {
+   }
+
+   /// <summary>Creates a sharded buffered sink invoking <paramref name="shardSinkFactory"/> per shard index.</summary>
+   public ShardedBufferedAuditSink(
+      Func<int, IAuditSink> shardSinkFactory,
+      ShardedBufferedAuditSinkOptions? options = null,
+      IAuditHasher? hasher = null)
+   {
+      ArgumentNullException.ThrowIfNull(shardSinkFactory);
+
+      _options = options ?? new ShardedBufferedAuditSinkOptions();
+      _hasher = hasher;
+
+      if (_options.AssignHashChainPerShard && _hasher is null)
+      {
+         throw new ArgumentNullException(
+            nameof(hasher),
+            "An IAuditHasher is required when AssignHashChainPerShard is enabled.");
+      }
+
+      var count = Math.Max(1, _options.ShardCount);
+      var capacity = Math.Max(1, _options.BoundedCapacityPerShard);
+      var fullMode = AuditOverflowPolicyMapper.ToChannelFullMode(_options.OverflowPolicy);
+
+      _shards = new AuditShardState[count];
+
+      for (var i = 0; i < count; i++)
+      {
+         var sink = shardSinkFactory(i)
+            ?? throw new InvalidOperationException($"Shard sink factory returned null for shard {i}.");
+
+         AuditShardState? shardRef = null;
+
+         var channel = Channel.CreateBounded<AuditRecord>(
+            new BoundedChannelOptions(capacity)
+            {
+               SingleReader = true,
+               SingleWriter = false,
+               FullMode = fullMode
+            },
+            itemDropped: _ =>
+            {
+               Interlocked.Increment(ref _droppedCount);
+
+               if (shardRef is not null)
+               {
+                  Interlocked.Increment(ref shardRef.ProcessedCount);
+                  SignalProgress(shardRef);
+               }
+
+               _options.OnDropped?.Invoke(1);
+            });
+
+         var shard = new AuditShardState(i, sink, channel, _options.AssignHashChainPerShard);
+         shardRef = shard;
+         _shards[i] = shard;
+         shard.WorkerTask = Task.Run(() => ProcessShardLoopAsync(shard));
+      }
+   }
+
+   /// <summary>Returns the deterministic shard index assigned to <paramref name="scope"/>.</summary>
+   public int GetShardIndex(AuditScopeKey scope)
+      => (int)(scope.ComputeShardHash() % (uint)_shards.Length);
+
+   /// <inheritdoc />
+   public ValueTask WriteAsync(AuditRecord record, CancellationToken ct = default)
+   {
+      ArgumentNullException.ThrowIfNull(record);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+      var shard = _shards[GetShardIndex(record.ScopeKey)];
+      Interlocked.Increment(ref shard.EnqueuedCount);
+      return shard.Channel.Writer.WriteAsync(record, ct);
+   }
+
+   /// <inheritdoc />
+   public async ValueTask WriteBatchAsync(IReadOnlyList<AuditRecord> records, CancellationToken ct = default)
+   {
+      ArgumentNullException.ThrowIfNull(records);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+      for (var i = 0; i < records.Count; i++)
+      {
+         var record = records[i];
+         var shard = _shards[GetShardIndex(record.ScopeKey)];
+         Interlocked.Increment(ref shard.EnqueuedCount);
+         await shard.Channel.Writer.WriteAsync(record, ct).ConfigureAwait(false);
+      }
+   }
+
+   /// <inheritdoc />
+   public async ValueTask FlushAsync(CancellationToken ct = default)
+   {
+      var targets = new long[_shards.Length];
+
+      for (var i = 0; i < _shards.Length; i++)
+      {
+         targets[i] = Volatile.Read(ref _shards[i].EnqueuedCount);
+      }
+
+      for (var i = 0; i < _shards.Length; i++)
+      {
+         var shard = _shards[i];
+         var target = targets[i];
+
+         while (Volatile.Read(ref shard.ProcessedCount) < target)
+         {
+            Task waitTask;
+
+            using (shard.FlushGate.EnterScope())
+            {
+               if (Volatile.Read(ref shard.ProcessedCount) >= target || shard.WorkerTask.IsCompleted)
+               {
+                  break;
+               }
+
+               waitTask = shard.ProgressSignal.Task;
+
+               if (!shard.WakeCts.IsCancellationRequested)
+               {
+                  shard.WakeCts.Cancel();
+               }
+            }
+
+            await waitTask.WaitAsync(ct).ConfigureAwait(false);
+         }
+
+         if (shard.Sink is IAuditFlushableSink flushable)
+         {
+            await flushable.FlushAsync(ct).ConfigureAwait(false);
+         }
+      }
+   }
+
+   /// <summary>Completes all shard channels and awaits draining every buffered batch across all workers.</summary>
+   public async Task CompleteAndFlushAsync(CancellationToken ct = default)
+   {
+      var tasks = new Task[_shards.Length];
+
+      for (var i = 0; i < _shards.Length; i++)
+      {
+         var shard = _shards[i];
+         shard.Channel.Writer.TryComplete();
+         CancelWake(shard);
+         tasks[i] = shard.WorkerTask;
+      }
+
+      await Task.WhenAll(tasks).WaitAsync(ct).ConfigureAwait(false);
+
+      for (var i = 0; i < _shards.Length; i++)
+      {
+         if (_shards[i].Sink is IAuditFlushableSink flushable)
+         {
+            await flushable.FlushAsync(ct).ConfigureAwait(false);
+         }
+      }
+   }
+
+   /// <inheritdoc />
+   public async ValueTask DisposeAsync()
+   {
+      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      {
+         return;
+      }
+
+      try
+      {
+         await CompleteAndFlushAsync().ConfigureAwait(false);
+      }
+      finally
+      {
+         _shutdownCts.Cancel();
+         _shutdownCts.Dispose();
+
+         for (var i = 0; i < _shards.Length; i++)
+         {
+            using (_shards[i].FlushGate.EnterScope())
+            {
+               _shards[i].WakeCts.Dispose();
+            }
+         }
+      }
+   }
+
+   private async Task ProcessShardLoopAsync(AuditShardState shard)
+   {
+      var maxBatchSize = Math.Max(1, _options.MaxBatchSize);
+      var batch = new List<AuditRecord>(maxBatchSize);
+      var reader = shard.Channel.Reader;
+
+      try
+      {
+         while (await reader.WaitToReadAsync(_shutdownCts.Token).ConfigureAwait(false))
+         {
+            batch.Clear();
+            var deadline = DateTime.UtcNow + _options.FlushInterval;
+
+            while (batch.Count < maxBatchSize)
+            {
+               if (reader.TryRead(out var item))
+               {
+                  batch.Add(StampIfNeeded(shard, item));
+                  continue;
+               }
+
+               var remaining = deadline - DateTime.UtcNow;
+
+               if (remaining <= TimeSpan.Zero || batch.Count == 0)
+               {
+                  break;
+               }
+
+               var wakeToken = CaptureWakeToken(shard);
+
+               if (wakeToken.IsCancellationRequested)
+               {
+                  ResetWakeToken(shard);
+                  break;
+               }
+
+               using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token, wakeToken);
+               linkedCts.CancelAfter(remaining);
+
+               try
+               {
+                  if (!await reader.WaitToReadAsync(linkedCts.Token).ConfigureAwait(false))
+                  {
+                     break;
+                  }
+               }
+               catch (OperationCanceledException) when (!_shutdownCts.IsCancellationRequested)
+               {
+                  ResetWakeToken(shard);
+                  break;
+               }
+            }
+
+            if (batch.Count > 0)
+            {
+               await FlushShardBatchAsync(shard, batch).ConfigureAwait(false);
+            }
+         }
+      }
+      catch (OperationCanceledException)
+      {
+      }
+
+      batch.Clear();
+
+      while (reader.TryRead(out var remainingItem))
+      {
+         batch.Add(StampIfNeeded(shard, remainingItem));
+
+         if (batch.Count >= maxBatchSize)
+         {
+            await FlushShardBatchAsync(shard, batch).ConfigureAwait(false);
+            batch.Clear();
+         }
+      }
+
+      if (batch.Count > 0)
+      {
+         await FlushShardBatchAsync(shard, batch).ConfigureAwait(false);
+      }
+
+      SignalProgress(shard);
+   }
+
+   private AuditRecord StampIfNeeded(AuditShardState shard, AuditRecord record)
+   {
+      if (shard.ChainHeads is null || _hasher is null || !record.Hash.IsEmpty)
+      {
+         return record;
+      }
+
+      var scopeKey = record.ScopeKey;
+      AuditSequenceNumber nextSequence;
+      AuditHash previousHash;
+
+      if (shard.ChainHeads.TryGetValue(scopeKey, out var head))
+      {
+         nextSequence = head.LastSequence.Next();
+         previousHash = head.LastHash;
+      }
+      else
+      {
+         nextSequence = AuditSequenceNumber.First;
+         previousHash = AuditHash.Genesis;
+      }
+
+      var hash = _hasher.ComputeRecordHash(record, nextSequence, previousHash);
+      shard.ChainHeads[scopeKey] = new AuditChainHead(nextSequence, hash);
+
+      return record.WithChainStamp(nextSequence, previousHash, hash);
+   }
+
+   private async Task FlushShardBatchAsync(AuditShardState shard, List<AuditRecord> batch)
+   {
+      try
+      {
+         await shard.Sink.WriteBatchAsync(batch, CancellationToken.None).ConfigureAwait(false);
+         _options.OnBatchFlushed?.Invoke(batch.Count);
+      }
+      catch (Exception ex)
+      {
+         _options.OnFlushError?.Invoke(ex, shard.Index);
+      }
+      finally
+      {
+         Interlocked.Add(ref shard.ProcessedCount, batch.Count);
+         SignalProgress(shard);
+      }
+   }
+
+   private static CancellationToken CaptureWakeToken(AuditShardState shard)
+   {
+      using (shard.FlushGate.EnterScope())
+      {
+         return shard.WakeCts.Token;
+      }
+   }
+
+   private void CancelWake(AuditShardState shard)
+   {
+      using (shard.FlushGate.EnterScope())
+      {
+         if (Volatile.Read(ref _disposed) == 0 && !shard.WakeCts.IsCancellationRequested)
+         {
+            shard.WakeCts.Cancel();
+         }
+      }
+   }
+
+   private void ResetWakeToken(AuditShardState shard)
+   {
+      using (shard.FlushGate.EnterScope())
+      {
+         if (Volatile.Read(ref _disposed) == 0 && shard.WakeCts.IsCancellationRequested)
+         {
+            shard.WakeCts.Dispose();
+            shard.WakeCts = new CancellationTokenSource();
+         }
+      }
+   }
+
+   private static void SignalProgress(AuditShardState shard)
+   {
+      TaskCompletionSource previous;
+
+      using (shard.FlushGate.EnterScope())
+      {
+         previous = shard.ProgressSignal;
+         shard.ProgressSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+      }
+
+      previous.TrySetResult();
+   }
+}
