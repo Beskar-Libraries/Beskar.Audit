@@ -1,3 +1,4 @@
+using System.Globalization;
 using Beskar.Audit.Generator.Helpers.Code;
 using Beskar.Audit.Generator.Models;
 using Microsoft.CodeAnalysis;
@@ -117,14 +118,15 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
    private static void WriteScopeFacadeFactories(
       ref CodeTextWriter writer,
       List<AuditScopeGroup> scopeGroups,
-      Dictionary<(string ScopePascal, string ScopeFqn), string> facadeNames)
+      Dictionary<(string ScopePascal, string ScopeClrFqn), string> facadeNames)
    {
       for (var i = 0; i < scopeGroups.Count; i++)
       {
          var group = scopeGroups[i];
-         var structName = facadeNames[(group.ScopeTypePascal, group.ScopeTypeFqn)];
+         var structName = facadeNames[(group.ScopeTypePascal, group.ScopeClrTypeFqn)];
+         var xmlScope = AuditCodeFormattingHelper.EscapeXmlCommentText(group.ScopeTypeRaw);
 
-         writer.WriteLineInterpolated($"/// <summary>Creates a zero-allocation audit facade bound to <c>{group.ScopeTypeRaw}</c> scope <paramref name=\"scopeId\"/>.</summary>");
+         writer.WriteLineInterpolated($"/// <summary>Creates a zero-allocation audit facade bound to <c>{xmlScope}</c> scope <paramref name=\"scopeId\"/>.</summary>");
          writer.WriteLineInterpolated($"public {structName} For{group.ScopeTypePascal}({group.ScopeTypeFqn} scopeId)");
          writer.UpIndent();
          writer.WriteLineInterpolated($"=> new {structName}(recorder, scopeId);");
@@ -140,16 +142,17 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
    private static void WriteScopeFacadeStructs(
       ref CodeTextWriter writer,
       List<AuditScopeGroup> scopeGroups,
-      Dictionary<(string ScopePascal, string ScopeFqn), string> facadeNames)
+      Dictionary<(string ScopePascal, string ScopeClrFqn), string> facadeNames)
    {
       for (var i = 0; i < scopeGroups.Count; i++)
       {
          var group = scopeGroups[i];
-         var structName = facadeNames[(group.ScopeTypePascal, group.ScopeTypeFqn)];
+         var structName = facadeNames[(group.ScopeTypePascal, group.ScopeClrTypeFqn)];
          var scopeLiteral = AuditCodeFormattingHelper.FormatLiteral(group.ScopeTypeRaw);
+         var xmlScope = AuditCodeFormattingHelper.EscapeXmlCommentText(group.ScopeTypeRaw);
 
          writer.WriteLine();
-         writer.WriteLineInterpolated($"/// <summary>Zero-allocation domain audit facade bound to a specific <c>{group.ScopeTypeRaw}</c> scope.</summary>");
+         writer.WriteLineInterpolated($"/// <summary>Zero-allocation domain audit facade bound to a specific <c>{xmlScope}</c> scope.</summary>");
          writer.WriteLineInterpolated($"public readonly struct {structName}");
          writer.OpenBody();
 
@@ -360,7 +363,7 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
          for (var g = 0; g < groups.Count; g++)
          {
             if (string.Equals(groups[g].ScopeTypePascal, scopePascal, StringComparison.Ordinal)
-               && string.Equals(groups[g].ScopeTypeFqn, scopeParam.Value.TypeFqn, StringComparison.Ordinal))
+               && string.Equals(groups[g].ScopeClrTypeFqn, scopeParam.Value.ClrTypeFqn, StringComparison.Ordinal))
             {
                match = groups[g];
                break;
@@ -369,6 +372,12 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
 
          if (match is not null)
          {
+            if (match.ScopeTypeFqn.EndsWith("?", StringComparison.Ordinal)
+               && !scopeParam.Value.TypeFqn.EndsWith("?", StringComparison.Ordinal))
+            {
+               match.ScopeTypeFqn = scopeParam.Value.TypeFqn;
+            }
+
             match.Events.Add(ev);
          }
          else
@@ -377,6 +386,7 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
                scopeRaw,
                scopePascal,
                scopeParam.Value.TypeFqn,
+               scopeParam.Value.ClrTypeFqn,
                scopeParam.Value.SimpleTypeName,
                [ev]));
          }
@@ -385,9 +395,10 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
       return groups;
    }
 
-   private static Dictionary<(string ScopePascal, string ScopeFqn), string> AssignFacadeNames(List<AuditScopeGroup> groups)
+   private static Dictionary<(string ScopePascal, string ScopeClrFqn), string> AssignFacadeNames(List<AuditScopeGroup> groups)
    {
-      var names = new Dictionary<(string ScopePascal, string ScopeFqn), string>();
+      var names = new Dictionary<(string ScopePascal, string ScopeClrFqn), string>();
+      var usedStructNames = new HashSet<string>(StringComparer.Ordinal);
 
       for (var i = 0; i < groups.Count; i++)
       {
@@ -402,11 +413,27 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
             }
          }
 
-         var structName = sameScopeCount == 1
-            ? $"{group.ScopeTypePascal}AuditScope"
-            : $"{group.ScopeTypePascal}AuditScope_{AuditCodeFormattingHelper.ToSafePascalIdentifier(group.ScopeTypeShortName)}";
+         var shortPart = AuditCodeFormattingHelper.ToSafePascalIdentifier(group.ScopeTypeShortName);
 
-         names[(group.ScopeTypePascal, group.ScopeTypeFqn)] = structName;
+         if (string.IsNullOrEmpty(shortPart))
+         {
+            shortPart = "Scope";
+         }
+
+         var baseName = sameScopeCount == 1
+            ? $"{group.ScopeTypePascal}AuditScope"
+            : $"{group.ScopeTypePascal}AuditScope_{shortPart}";
+
+         var structName = baseName;
+         var suffix = 2;
+
+         while (!usedStructNames.Add(structName))
+         {
+            structName = $"{baseName}_{suffix.ToString(CultureInfo.InvariantCulture)}";
+            suffix++;
+         }
+
+         names[(group.ScopeTypePascal, group.ScopeClrTypeFqn)] = structName;
       }
 
       return names;

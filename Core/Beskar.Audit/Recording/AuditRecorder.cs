@@ -72,7 +72,7 @@ public sealed class AuditRecorder : IAuditRecorder
    {
       var startTimestamp = _options.TimeProvider.GetTimestamp();
       var context = ResolveContext(out var activeOperation);
-      var metadata = auditEvent.ExtractMetadata();
+      var metadata = auditEvent.ExtractMetadata(_redactor);
       var payloadUtf8 = SerializePayloadUtf8(in auditEvent, _redactor, _protector);
       var extraUtf8 = SerializeExtraFieldsUtf8(extraFields);
       var language = context.Language ?? _options.DefaultLanguage;

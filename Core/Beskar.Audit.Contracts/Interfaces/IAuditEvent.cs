@@ -25,6 +25,10 @@ public interface IAuditEvent<TSelf>
    /// <summary>Extracts routing, ownership, and identity metadata without reflection.</summary>
    public AuditEventMetadata ExtractMetadata();
 
+   /// <summary>Extracts routing, ownership, and identity metadata applying <paramref name="redactor"/> to any protected role properties.</summary>
+   public AuditEventMetadata ExtractMetadata(IAuditRedactor redactor)
+      => ExtractMetadata();
+
    /// <summary>Writes the event payload directly as UTF-8 JSON with compile-time redaction and personal-data protection.</summary>
    public void WritePayloadJson(
       Utf8JsonWriter writer,

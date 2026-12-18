@@ -366,6 +366,8 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
       writer.WriteLine();
 
       writer.WriteLine("var values = new global::System.Collections.Generic.Dictionary<string, string>(global::System.StringComparer.OrdinalIgnoreCase);");
+      writer.WriteLine("try");
+      writer.OpenBody();
       writer.WriteLine("var reader = new global::System.Text.Json.Utf8JsonReader(record.PayloadUtf8.Span);");
       writer.WriteLine();
       writer.WriteLine("if (reader.Read() && reader.TokenType == global::System.Text.Json.JsonTokenType.StartObject)");
@@ -403,6 +405,10 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
       writer.CloseBody();
       writer.CloseBody();
       writer.CloseBody();
+      writer.CloseBody();
+      writer.WriteLine("catch (global::System.Text.Json.JsonException)");
+      writer.OpenBody();
+      writer.CloseBody();
       writer.WriteLine();
 
       writer.WriteLine("var result = new global::System.Text.StringBuilder(tpl.Length + 32);");
@@ -412,6 +418,13 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
       writer.OpenBody();
       writer.WriteLine("if (tpl[index] == '{')");
       writer.OpenBody();
+      writer.WriteLine("if (index + 1 < tpl.Length && tpl[index + 1] == '{')");
+      writer.OpenBody();
+      writer.WriteLine("result.Append('{');");
+      writer.WriteLine("index += 2;");
+      writer.WriteLine("continue;");
+      writer.CloseBody();
+      writer.WriteLine();
       writer.WriteLine("var end = tpl.IndexOf('}', index + 1);");
       writer.WriteLine();
       writer.WriteLine("if (end > index + 1)");
@@ -430,6 +443,12 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
       writer.WriteLine("index = end + 1;");
       writer.WriteLine("continue;");
       writer.CloseBody();
+      writer.CloseBody();
+      writer.WriteLine("else if (tpl[index] == '}' && index + 1 < tpl.Length && tpl[index + 1] == '}')");
+      writer.OpenBody();
+      writer.WriteLine("result.Append('}');");
+      writer.WriteLine("index += 2;");
+      writer.WriteLine("continue;");
       writer.CloseBody();
       writer.WriteLine();
       writer.WriteLine("result.Append(tpl[index++]);");
@@ -482,7 +501,7 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
       writer.WriteLine("var entries = new global::System.Collections.Generic.List<(string Tag, double Q, int Order)>();");
       writer.WriteLine("var parts = header.Split(',');");
       writer.WriteLine();
-      writer.WriteLine("for (var i = 0; i < parts.Length; i++)");
+      writer.WriteLine("for (var i = 0; i < parts.Length && entries.Count < 64; i++)");
       writer.OpenBody();
       writer.WriteLine("var segment = parts[i].Trim();");
       writer.WriteLine("if (segment.Length == 0) continue;");
@@ -493,9 +512,21 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
       writer.WriteLine();
       writer.WriteLine("if (semi >= 0)");
       writer.OpenBody();
-      writer.WriteLine("var qIndex = segment.IndexOf(\"q=\", semi, global::System.StringComparison.OrdinalIgnoreCase);");
-      writer.WriteLine("if (qIndex >= 0 && double.TryParse(segment.Substring(qIndex + 2).Trim(), global::System.Globalization.NumberStyles.Float, global::System.Globalization.CultureInfo.InvariantCulture, out var parsedQ))");
+      writer.WriteLine("var paramParts = segment.Substring(semi + 1).Split(';');");
+      writer.WriteLine("for (var p = 0; p < paramParts.Length; p++)");
       writer.OpenBody();
+      writer.WriteLine("var param = paramParts[p].Trim();");
+      writer.WriteLine("if (param.Length == 0) continue;");
+      writer.WriteLine("var eq = param.IndexOf('=');");
+      writer.WriteLine("if (eq < 0)");
+      writer.OpenBody();
+      writer.WriteLine("if (string.Equals(param, \"q\", global::System.StringComparison.OrdinalIgnoreCase)) { q = -1.0; break; }");
+      writer.WriteLine("continue;");
+      writer.CloseBody();
+      writer.WriteLine("var key = param.Substring(0, eq).Trim();");
+      writer.WriteLine("if (!string.Equals(key, \"q\", global::System.StringComparison.OrdinalIgnoreCase)) continue;");
+      writer.WriteLine("var rawVal = param.Substring(eq + 1).Trim();");
+      writer.WriteLine("if (!double.TryParse(rawVal, global::System.Globalization.NumberStyles.AllowDecimalPoint, global::System.Globalization.CultureInfo.InvariantCulture, out var parsedQ) || !double.IsFinite(parsedQ) || parsedQ is < 0.0 or > 1.0) { q = -1.0; break; }");
       writer.WriteLine("q = parsedQ;");
       writer.CloseBody();
       writer.CloseBody();
@@ -591,6 +622,8 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
 
          writer.WriteLine("private static void CollectMatchingFields(global::System.ReadOnlySpan<byte> payloadUtf8, global::System.Collections.Generic.HashSet<string> destination, string[] fieldNames)");
          writer.OpenBody();
+         writer.WriteLine("try");
+         writer.OpenBody();
          writer.WriteLine("var reader = new global::System.Text.Json.Utf8JsonReader(payloadUtf8);");
          writer.WriteLine("if (!reader.Read() || reader.TokenType != global::System.Text.Json.JsonTokenType.StartObject) return;");
          writer.WriteLine();
@@ -630,6 +663,10 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
          writer.OpenBody();
          writer.WriteLine("reader.Skip();");
          writer.CloseBody();
+         writer.CloseBody();
+         writer.CloseBody();
+         writer.WriteLine("catch (global::System.Text.Json.JsonException)");
+         writer.OpenBody();
          writer.CloseBody();
          writer.CloseBody();
          writer.CloseBody();

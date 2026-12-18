@@ -31,11 +31,11 @@ internal static class AuditCodeFormattingHelper
 
       for (var i = 0; i < containers.Length; i++)
       {
-         writer.WriteLineInterpolated($"{containers[i].Keyword} {containers[i].Name}");
+         writer.WriteLineInterpolated($"{containers[i].Keyword} {EscapeIdentifier(containers[i].Name)}");
          writer.OpenBody();
       }
 
-      writer.WriteLineInterpolated($"{header.Keyword} {header.SelfTypeName} : {baseInterface}");
+      writer.WriteLineInterpolated($"{header.Keyword} {EscapeIdentifier(header.SelfTypeName)} : {baseInterface}");
       writer.OpenBody();
    }
 
@@ -53,6 +53,17 @@ internal static class AuditCodeFormattingHelper
 
    public static string FormatLiteral(string value)
       => SymbolDisplay.FormatLiteral(value, quote: true);
+
+   public static string EscapeIdentifier(string name)
+      => SyntaxFacts.GetKeywordKind(name) != SyntaxKind.None ? "@" + name : name;
+
+   public static string EscapeXmlCommentText(string value)
+      => value
+         .Replace("&", "&amp;")
+         .Replace("<", "&lt;")
+         .Replace(">", "&gt;")
+         .Replace("\r", " ")
+         .Replace("\n", " ");
 
    public static string NormalizeLanguageTag(string? raw)
    {
@@ -76,6 +87,8 @@ internal static class AuditCodeFormattingHelper
          or AuditPropertyTypeKind.Int64
          or AuditPropertyTypeKind.Int16
          or AuditPropertyTypeKind.Byte
+         or AuditPropertyTypeKind.SByte
+         or AuditPropertyTypeKind.UInt16
          or AuditPropertyTypeKind.UInt32
          or AuditPropertyTypeKind.UInt64
          or AuditPropertyTypeKind.Double
@@ -117,6 +130,21 @@ internal static class AuditCodeFormattingHelper
       }
 
       return $"{expression}.ToString()";
+   }
+
+   public static string EmitToPersonalDataString(string expression, AuditTypeKindSpec kind)
+   {
+      if (kind.Kind is AuditPropertyTypeKind.DateOnly
+         or AuditPropertyTypeKind.TimeOnly
+         or AuditPropertyTypeKind.DateTime
+         or AuditPropertyTypeKind.DateTimeOffset)
+      {
+         return kind.IsNullableValue
+            ? $"({expression}.HasValue ? {expression}.Value.ToString(\"O\", global::System.Globalization.CultureInfo.InvariantCulture) : null)"
+            : $"{expression}.ToString(\"O\", global::System.Globalization.CultureInfo.InvariantCulture)";
+      }
+
+      return EmitToInvariantString(expression, kind);
    }
 
    public static List<(string Language, string Template)> MergeEventTemplates(
@@ -403,11 +431,6 @@ internal static class AuditCodeFormattingHelper
 
          if (ch == '}')
          {
-            if (i + 1 < template.Length && template[i + 1] == '}')
-            {
-               return -1;
-            }
-
             return i;
          }
 
@@ -437,7 +460,7 @@ internal static class AuditCodeFormattingHelper
 
    private static string BuildPlaceholderValueExpression(AuditPropertySpec property, bool localizedMode)
    {
-      var stringExpr = EmitToInvariantString("this." + property.Name, property.TypeKind);
+      var stringExpr = EmitToInvariantString("this." + EscapeIdentifier(property.Name), property.TypeKind);
 
       if (property.IsPersonalData)
       {

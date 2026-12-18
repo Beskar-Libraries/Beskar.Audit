@@ -15,6 +15,7 @@ public sealed partial class AuditGenerator
    public const string UnknownTemplatePlaceholderId = "BA0009";
    public const string DuplicateAuditTemplateLanguageId = "BA0010";
    public const string MissingRequiredAuditTranslationId = "BA0011";
+   public const string UnsupportedAuditTypeShapeId = "BA0012";
 
    private static readonly DiagnosticDescriptor DuplicateEventCodeRule = new(
       id: DuplicateEventCodeId,
@@ -104,6 +105,14 @@ public sealed partial class AuditGenerator
       defaultSeverity: DiagnosticSeverity.Error,
       isEnabledByDefault: true);
 
+   private static readonly DiagnosticDescriptor UnsupportedAuditTypeShapeRule = new(
+      id: UnsupportedAuditTypeShapeId,
+      title: "Unsupported audit type declaration",
+      messageFormat: "Type '{0}' cannot be used with Beskar.Audit source generation: {1}",
+      category: "Beskar.Audit",
+      defaultSeverity: DiagnosticSeverity.Error,
+      isEnabledByDefault: true);
+
    private static readonly Dictionary<string, DiagnosticDescriptor> Diagnostics = new(StringComparer.Ordinal)
    {
       [DuplicateEventCodeId] = DuplicateEventCodeRule,
@@ -116,6 +125,7 @@ public sealed partial class AuditGenerator
       [MissingAuditTranslationId] = MissingAuditTranslationRule,
       [UnknownTemplatePlaceholderId] = UnknownTemplatePlaceholderRule,
       [DuplicateAuditTemplateLanguageId] = DuplicateAuditTemplateLanguageRule,
-      [MissingRequiredAuditTranslationId] = MissingRequiredAuditTranslationRule
+      [MissingRequiredAuditTranslationId] = MissingRequiredAuditTranslationRule,
+      [UnsupportedAuditTypeShapeId] = UnsupportedAuditTypeShapeRule
    };
 }

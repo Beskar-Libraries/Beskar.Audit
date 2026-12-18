@@ -6,6 +6,7 @@ internal sealed class AuditScopeGroup(
    string scopeTypeRaw,
    string scopeTypePascal,
    string scopeTypeFqn,
+   string scopeClrTypeFqn,
    string scopeTypeShortName,
    List<AuditEventSpec> events)
 {
@@ -13,7 +14,9 @@ internal sealed class AuditScopeGroup(
 
    public string ScopeTypePascal { get; } = scopeTypePascal;
 
-   public string ScopeTypeFqn { get; } = scopeTypeFqn;
+   public string ScopeTypeFqn { get; set; } = scopeTypeFqn;
+
+   public string ScopeClrTypeFqn { get; } = scopeClrTypeFqn;
 
    public string ScopeTypeShortName { get; } = scopeTypeShortName;
 

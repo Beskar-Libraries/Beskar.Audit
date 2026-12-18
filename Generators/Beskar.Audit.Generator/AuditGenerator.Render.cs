@@ -299,11 +299,6 @@ public sealed partial class AuditGenerator
 
          if (ch == '}')
          {
-            if (i + 1 < template.Length && template[i + 1] == '}')
-            {
-               return -1;
-            }
-
             return i;
          }
 

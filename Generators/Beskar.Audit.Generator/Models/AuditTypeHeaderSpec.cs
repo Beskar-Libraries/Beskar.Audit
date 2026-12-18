@@ -7,4 +7,5 @@ internal readonly record struct AuditTypeHeaderSpec(
    SequenceArray<AuditTypeContainerSpec> Containers,
    string Keyword,
    string SelfTypeName,
-   string HintName);
+   string HintName,
+   bool IsValueType);

@@ -7,6 +7,8 @@ namespace Beskar.Audit.Generator.Rendering;
 
 internal static class AuditJsonEmissionHelper
 {
+   private const byte RedactModeRemove = 4;
+
    public static string GetEqualityExpression(
       string left,
       string right,
@@ -92,16 +94,21 @@ internal static class AuditJsonEmissionHelper
 
       if (property.IsPersonalData)
       {
-         var strExpr = AuditCodeFormattingHelper.EmitToInvariantString(valueExpr, property.TypeKind);
-         var nameLiteral = AuditCodeFormattingHelper.FormatLiteral(property.Name);
+         var strExpr = AuditCodeFormattingHelper.EmitToPersonalDataString(valueExpr, property.TypeKind);
+         var aadNameLiteral = AuditCodeFormattingHelper.FormatLiteral(property.JsonName);
 
          writer.WriteLineInterpolated(
-            $"writer.WriteString({propLiteral}, protector is not null ? protector.Protect({subjectIdVar}, {nameLiteral}, {strExpr}) : redactor.Redact({strExpr}, global::Beskar.Audit.Contracts.Enums.AuditRedactionMode.Full, \"***\"));");
+            $"writer.WriteString({propLiteral}, protector is not null ? protector.Protect({subjectIdVar}, {aadNameLiteral}, {strExpr}) : redactor.Redact({strExpr}, global::Beskar.Audit.Contracts.Enums.AuditRedactionMode.Full, \"***\"));");
          return;
       }
 
       if (property.IsRedacted)
       {
+         if (property.RedactMode == RedactModeRemove)
+         {
+            return;
+         }
+
          var strExpr = AuditCodeFormattingHelper.EmitToInvariantString(valueExpr, property.TypeKind);
          var maskLiteral = AuditCodeFormattingHelper.FormatLiteral(property.RedactMask);
 
@@ -151,6 +158,18 @@ internal static class AuditJsonEmissionHelper
       writer.WriteLine("if (!reader.Read()) break;");
       writer.WriteLine();
 
+      var primaryJsonNames = new HashSet<string>(StringComparer.Ordinal);
+
+      for (var i = 0; i < props.Length; i++)
+      {
+         if (!props[i].IsIgnored)
+         {
+            primaryJsonNames.Add(props[i].JsonName.ToLowerInvariant());
+         }
+      }
+
+      var emittedCases = new HashSet<string>(StringComparer.Ordinal);
+
       writer.WriteLineInterpolated($"switch ({propNameVar}.ToLowerInvariant())");
       writer.OpenBody();
 
@@ -165,10 +184,22 @@ internal static class AuditJsonEmissionHelper
 
          var jsonLower = property.JsonName.ToLowerInvariant();
          var clrLower = property.Name.ToLowerInvariant();
+         var emitPrimary = emittedCases.Add(jsonLower);
+         var emitClrFallback = !string.Equals(jsonLower, clrLower, StringComparison.Ordinal)
+            && !primaryJsonNames.Contains(clrLower)
+            && emittedCases.Add(clrLower);
 
-         writer.WriteLineInterpolated($"case {AuditCodeFormattingHelper.FormatLiteral(jsonLower)}:");
+         if (!emitPrimary && !emitClrFallback)
+         {
+            continue;
+         }
 
-         if (!string.Equals(jsonLower, clrLower, StringComparison.Ordinal))
+         if (emitPrimary)
+         {
+            writer.WriteLineInterpolated($"case {AuditCodeFormattingHelper.FormatLiteral(jsonLower)}:");
+         }
+
+         if (emitClrFallback)
          {
             writer.WriteLineInterpolated($"case {AuditCodeFormattingHelper.FormatLiteral(clrLower)}:");
          }
@@ -194,14 +225,33 @@ internal static class AuditJsonEmissionHelper
       if (hasPositionalCtor && ctorNames.Length > 0)
       {
          var args = new string[ctorNames.Length];
+         var ctorPropNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
          for (var i = 0; i < ctorNames.Length; i++)
          {
+            ctorPropNames.Add(ctorNames[i]);
             var matched = FindPropertyIgnoreCase(props, ctorNames[i]);
             args[i] = matched is not null ? $"{prefix}{matched.Name}" : "default!";
          }
 
-         writer.WriteLineInterpolated($"{resultVar} = new {typeFqn}({string.Join(", ", args)});");
+         var extraSettable = new List<string>();
+
+         for (var i = 0; i < props.Length; i++)
+         {
+            if (props[i].HasSetter && !ctorPropNames.Contains(props[i].Name))
+            {
+               extraSettable.Add($"{AuditCodeFormattingHelper.EscapeIdentifier(props[i].Name)} = {prefix}{props[i].Name}");
+            }
+         }
+
+         if (extraSettable.Count > 0)
+         {
+            writer.WriteLineInterpolated($"{resultVar} = new {typeFqn}({string.Join(", ", args)}) {{ {string.Join(", ", extraSettable)} }};");
+         }
+         else
+         {
+            writer.WriteLineInterpolated($"{resultVar} = new {typeFqn}({string.Join(", ", args)});");
+         }
       }
       else
       {
@@ -211,7 +261,7 @@ internal static class AuditJsonEmissionHelper
          {
             if (props[i].HasSetter)
             {
-               settable.Add($"{props[i].Name} = {prefix}{props[i].Name}");
+               settable.Add($"{AuditCodeFormattingHelper.EscapeIdentifier(props[i].Name)} = {prefix}{props[i].Name}");
             }
          }
 
@@ -311,7 +361,13 @@ internal static class AuditJsonEmissionHelper
                   continue;
                }
 
-               WriteJsonProperty(ref writer, nested[i].JsonName, $"{objVar}.{nested[i].Name}", nested[i], subjectIdVar, ref varCounter);
+               WriteJsonProperty(
+                  ref writer,
+                  nested[i].JsonName,
+                  $"{objVar}.{AuditCodeFormattingHelper.EscapeIdentifier(nested[i].Name)}",
+                  nested[i],
+                  subjectIdVar,
+                  ref varCounter);
             }
 
             writer.WriteLine("writer.WriteEndObject();");
@@ -330,12 +386,18 @@ internal static class AuditJsonEmissionHelper
          case AuditPropertyTypeKind.Int64:
          case AuditPropertyTypeKind.Int16:
          case AuditPropertyTypeKind.Byte:
+         case AuditPropertyTypeKind.SByte:
+         case AuditPropertyTypeKind.UInt16:
          case AuditPropertyTypeKind.UInt32:
          case AuditPropertyTypeKind.UInt64:
          case AuditPropertyTypeKind.Double:
          case AuditPropertyTypeKind.Float:
          case AuditPropertyTypeKind.Decimal:
             writer.WriteLineInterpolated($"writer.WriteNumber({propLiteral}, {expr});");
+            break;
+
+         case AuditPropertyTypeKind.Char:
+            writer.WriteLineInterpolated($"writer.WriteString({propLiteral}, {expr}.ToString());");
             break;
 
          case AuditPropertyTypeKind.Guid:
@@ -416,12 +478,18 @@ internal static class AuditJsonEmissionHelper
          case AuditPropertyTypeKind.Int64:
          case AuditPropertyTypeKind.Int16:
          case AuditPropertyTypeKind.Byte:
+         case AuditPropertyTypeKind.SByte:
+         case AuditPropertyTypeKind.UInt16:
          case AuditPropertyTypeKind.UInt32:
          case AuditPropertyTypeKind.UInt64:
          case AuditPropertyTypeKind.Double:
          case AuditPropertyTypeKind.Float:
          case AuditPropertyTypeKind.Decimal:
             writer.WriteLineInterpolated($"writer.WriteNumberValue({expr});");
+            break;
+
+         case AuditPropertyTypeKind.Char:
+            writer.WriteLineInterpolated($"writer.WriteStringValue({expr}.ToString());");
             break;
 
          case AuditPropertyTypeKind.Guid:
@@ -439,6 +507,35 @@ internal static class AuditJsonEmissionHelper
             writer.WriteLineInterpolated($"writer.WriteStringValue({expr}.ToString(\"O\", global::System.Globalization.CultureInfo.InvariantCulture));");
             break;
 
+         case AuditPropertyTypeKind.Array:
+         case AuditPropertyTypeKind.List:
+         case AuditPropertyTypeKind.HashSet:
+         {
+            var itemVar = $"__it{(varCounter++).ToString(CultureInfo.InvariantCulture)}";
+
+            writer.WriteLine("writer.WriteStartArray();");
+            writer.WriteLineInterpolated($"foreach (var {itemVar} in {expr})");
+            writer.OpenBody();
+            WriteTypedValue(ref writer, itemVar, kind.ElementKind!, subjectIdVar, ref varCounter);
+            writer.CloseBody();
+            writer.WriteLine("writer.WriteEndArray();");
+            break;
+         }
+
+         case AuditPropertyTypeKind.StringDictionary:
+         {
+            var kvVar = $"__kv{(varCounter++).ToString(CultureInfo.InvariantCulture)}";
+
+            writer.WriteLine("writer.WriteStartObject();");
+            writer.WriteLineInterpolated($"foreach (var {kvVar} in {expr})");
+            writer.OpenBody();
+            writer.WriteLineInterpolated($"writer.WritePropertyName({kvVar}.Key);");
+            WriteTypedValue(ref writer, $"{kvVar}.Value", kind.ElementKind!, subjectIdVar, ref varCounter);
+            writer.CloseBody();
+            writer.WriteLine("writer.WriteEndObject();");
+            break;
+         }
+
          case AuditPropertyTypeKind.NestedObject:
          {
             var objVar = $"__no{(varCounter++).ToString(CultureInfo.InvariantCulture)}";
@@ -455,7 +552,13 @@ internal static class AuditJsonEmissionHelper
                   continue;
                }
 
-               WriteJsonProperty(ref writer, nested[i].JsonName, $"{objVar}.{nested[i].Name}", nested[i], subjectIdVar, ref varCounter);
+               WriteJsonProperty(
+                  ref writer,
+                  nested[i].JsonName,
+                  $"{objVar}.{AuditCodeFormattingHelper.EscapeIdentifier(nested[i].Name)}",
+                  nested[i],
+                  subjectIdVar,
+                  ref varCounter);
             }
 
             writer.WriteLine("writer.WriteEndObject();");
@@ -463,7 +566,7 @@ internal static class AuditJsonEmissionHelper
          }
 
          default:
-            writer.WriteLineInterpolated($"writer.WriteStringValue({expr}?.ToString());");
+            writer.WriteLineInterpolated($"writer.WriteStringValue({expr}.ToString());");
             break;
       }
    }
@@ -482,23 +585,139 @@ internal static class AuditJsonEmissionHelper
          return;
       }
 
-      if (property.IsPersonalData && kind.Kind == AuditPropertyTypeKind.String)
+      if (property.IsPersonalData)
       {
-         var nameLiteral = AuditCodeFormattingHelper.FormatLiteral(property.Name);
+         var aadNameLiteral = AuditCodeFormattingHelper.FormatLiteral(property.JsonName);
+         var rawVar = $"__rawPii{(readCounter++).ToString(CultureInfo.InvariantCulture)}";
+         var plainVar = $"__plainPii{(readCounter++).ToString(CultureInfo.InvariantCulture)}";
 
          writer.WriteLine("if (reader.TokenType == global::System.Text.Json.JsonTokenType.Null)");
          writer.OpenBody();
          writer.WriteLineInterpolated($"{targetVar} = default!;");
          writer.CloseBody();
-         writer.WriteLine("else");
+         writer.WriteLine("else if (reader.TokenType == global::System.Text.Json.JsonTokenType.String)");
          writer.OpenBody();
-         writer.WriteLine("var __rawPii = reader.GetString();");
-         writer.WriteLineInterpolated($"{targetVar} = (protector is not null ? protector.Unprotect({nameLiteral}, __rawPii) : __rawPii)!;");
+         writer.WriteLineInterpolated($"var {rawVar} = reader.GetString();");
+         writer.WriteLineInterpolated($"var {plainVar} = protector is not null ? protector.Unprotect({aadNameLiteral}, {rawVar}) : {rawVar};");
+
+         if (kind.Kind == AuditPropertyTypeKind.String)
+         {
+            writer.WriteLineInterpolated($"{targetVar} = {plainVar}!;");
+         }
+         else
+         {
+            writer.WriteLineInterpolated($"if ({plainVar} is not null)");
+            writer.OpenBody();
+            WriteParsePersonalDataString(ref writer, plainVar, targetVar, kind, ref readCounter);
+            writer.CloseBody();
+         }
+
+         writer.CloseBody();
+         writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray)");
+         writer.OpenBody();
+         writer.WriteLine("reader.Skip();");
          writer.CloseBody();
          return;
       }
 
       WriteTypedValueRead(ref writer, targetVar, kind, ref readCounter);
+   }
+
+   private static void WriteParsePersonalDataString(
+      ref CodeTextWriter writer,
+      string plainVar,
+      string targetVar,
+      AuditTypeKindSpec kind,
+      ref int readCounter)
+   {
+      var id = readCounter++;
+
+      switch (kind.Kind)
+      {
+         case AuditPropertyTypeKind.Bool:
+            writer.WriteLineInterpolated($"if (bool.TryParse({plainVar}, out var __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.Int32:
+            writer.WriteLineInterpolated($"if (int.TryParse({plainVar}, global::System.Globalization.NumberStyles.Integer, global::System.Globalization.CultureInfo.InvariantCulture, out var __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.Int64:
+            writer.WriteLineInterpolated($"if (long.TryParse({plainVar}, global::System.Globalization.NumberStyles.Integer, global::System.Globalization.CultureInfo.InvariantCulture, out var __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.Int16:
+            writer.WriteLineInterpolated($"if (short.TryParse({plainVar}, global::System.Globalization.NumberStyles.Integer, global::System.Globalization.CultureInfo.InvariantCulture, out var __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.Byte:
+            writer.WriteLineInterpolated($"if (byte.TryParse({plainVar}, global::System.Globalization.NumberStyles.Integer, global::System.Globalization.CultureInfo.InvariantCulture, out var __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.SByte:
+            writer.WriteLineInterpolated($"if (sbyte.TryParse({plainVar}, global::System.Globalization.NumberStyles.Integer, global::System.Globalization.CultureInfo.InvariantCulture, out var __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.UInt16:
+            writer.WriteLineInterpolated($"if (ushort.TryParse({plainVar}, global::System.Globalization.NumberStyles.Integer, global::System.Globalization.CultureInfo.InvariantCulture, out var __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.UInt32:
+            writer.WriteLineInterpolated($"if (uint.TryParse({plainVar}, global::System.Globalization.NumberStyles.Integer, global::System.Globalization.CultureInfo.InvariantCulture, out var __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.UInt64:
+            writer.WriteLineInterpolated($"if (ulong.TryParse({plainVar}, global::System.Globalization.NumberStyles.Integer, global::System.Globalization.CultureInfo.InvariantCulture, out var __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.Double:
+            writer.WriteLineInterpolated($"if (double.TryParse({plainVar}, global::System.Globalization.NumberStyles.Float, global::System.Globalization.CultureInfo.InvariantCulture, out var __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.Float:
+            writer.WriteLineInterpolated($"if (float.TryParse({plainVar}, global::System.Globalization.NumberStyles.Float, global::System.Globalization.CultureInfo.InvariantCulture, out var __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.Decimal:
+            writer.WriteLineInterpolated($"if (decimal.TryParse({plainVar}, global::System.Globalization.NumberStyles.Number, global::System.Globalization.CultureInfo.InvariantCulture, out var __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.Char:
+            writer.WriteLineInterpolated($"if ({plainVar}.Length == 1) {targetVar} = {plainVar}[0];");
+            break;
+
+         case AuditPropertyTypeKind.Guid:
+            writer.WriteLineInterpolated($"if (global::System.Guid.TryParse({plainVar}, out var __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.DateTime:
+            writer.WriteLineInterpolated($"if (global::System.DateTime.TryParse({plainVar}, global::System.Globalization.CultureInfo.InvariantCulture, global::System.Globalization.DateTimeStyles.RoundtripKind, out var __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.DateTimeOffset:
+            writer.WriteLineInterpolated($"if (global::System.DateTimeOffset.TryParse({plainVar}, global::System.Globalization.CultureInfo.InvariantCulture, global::System.Globalization.DateTimeStyles.RoundtripKind, out var __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.TimeSpan:
+            writer.WriteLineInterpolated($"if (global::System.TimeSpan.TryParseExact({plainVar}, \"c\", global::System.Globalization.CultureInfo.InvariantCulture, out var __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.DateOnly:
+            writer.WriteLineInterpolated($"if (global::System.DateOnly.TryParseExact({plainVar}, \"O\", global::System.Globalization.CultureInfo.InvariantCulture, global::System.Globalization.DateTimeStyles.None, out var __pv{id}) || global::System.DateOnly.TryParse({plainVar}, global::System.Globalization.CultureInfo.InvariantCulture, global::System.Globalization.DateTimeStyles.None, out __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.TimeOnly:
+            writer.WriteLineInterpolated($"if (global::System.TimeOnly.TryParseExact({plainVar}, \"O\", global::System.Globalization.CultureInfo.InvariantCulture, global::System.Globalization.DateTimeStyles.None, out var __pv{id}) || global::System.TimeOnly.TryParse({plainVar}, global::System.Globalization.CultureInfo.InvariantCulture, global::System.Globalization.DateTimeStyles.None, out __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.Enum:
+            writer.WriteLineInterpolated($"if (global::System.Enum.TryParse<{kind.UnderlyingFqn}>({plainVar}, ignoreCase: true, out var __pv{id})) {targetVar} = __pv{id};");
+            break;
+
+         case AuditPropertyTypeKind.ParsableString:
+            writer.WriteLineInterpolated($"if (__TryParse<{kind.UnderlyingFqn}>({plainVar}, out var __pv{id})) {targetVar} = __pv{id};");
+            break;
+      }
    }
 
    private static void WriteTypedValueRead(
@@ -517,79 +736,112 @@ internal static class AuditJsonEmissionHelper
       switch (kind.Kind)
       {
          case AuditPropertyTypeKind.String:
-            writer.WriteLineInterpolated($"{targetVar} = reader.GetString()!;");
+            writer.WriteLineInterpolated($"if (reader.TokenType == global::System.Text.Json.JsonTokenType.String) {targetVar} = reader.GetString()!;");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
 
          case AuditPropertyTypeKind.Bool:
             writer.WriteLineInterpolated($"if (reader.TokenType is global::System.Text.Json.JsonTokenType.True or global::System.Text.Json.JsonTokenType.False) {targetVar} = reader.GetBoolean();");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
 
          case AuditPropertyTypeKind.Int32:
-            writer.WriteLineInterpolated($"if (reader.TryGetInt32(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLineInterpolated($"if (reader.TokenType == global::System.Text.Json.JsonTokenType.Number && reader.TryGetInt32(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
 
          case AuditPropertyTypeKind.Int64:
-            writer.WriteLineInterpolated($"if (reader.TryGetInt64(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLineInterpolated($"if (reader.TokenType == global::System.Text.Json.JsonTokenType.Number && reader.TryGetInt64(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
 
          case AuditPropertyTypeKind.Int16:
-            writer.WriteLineInterpolated($"if (reader.TryGetInt16(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLineInterpolated($"if (reader.TokenType == global::System.Text.Json.JsonTokenType.Number && reader.TryGetInt16(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
 
          case AuditPropertyTypeKind.Byte:
-            writer.WriteLineInterpolated($"if (reader.TryGetByte(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLineInterpolated($"if (reader.TokenType == global::System.Text.Json.JsonTokenType.Number && reader.TryGetByte(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
+            break;
+
+         case AuditPropertyTypeKind.SByte:
+            writer.WriteLineInterpolated($"if (reader.TokenType == global::System.Text.Json.JsonTokenType.Number && reader.TryGetSByte(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
+            break;
+
+         case AuditPropertyTypeKind.UInt16:
+            writer.WriteLineInterpolated($"if (reader.TokenType == global::System.Text.Json.JsonTokenType.Number && reader.TryGetUInt16(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
 
          case AuditPropertyTypeKind.UInt32:
-            writer.WriteLineInterpolated($"if (reader.TryGetUInt32(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLineInterpolated($"if (reader.TokenType == global::System.Text.Json.JsonTokenType.Number && reader.TryGetUInt32(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
 
          case AuditPropertyTypeKind.UInt64:
-            writer.WriteLineInterpolated($"if (reader.TryGetUInt64(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLineInterpolated($"if (reader.TokenType == global::System.Text.Json.JsonTokenType.Number && reader.TryGetUInt64(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
 
          case AuditPropertyTypeKind.Double:
-            writer.WriteLineInterpolated($"if (reader.TryGetDouble(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLineInterpolated($"if (reader.TokenType == global::System.Text.Json.JsonTokenType.Number && reader.TryGetDouble(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
 
          case AuditPropertyTypeKind.Float:
-            writer.WriteLineInterpolated($"if (reader.TryGetSingle(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLineInterpolated($"if (reader.TokenType == global::System.Text.Json.JsonTokenType.Number && reader.TryGetSingle(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
 
          case AuditPropertyTypeKind.Decimal:
-            writer.WriteLineInterpolated($"if (reader.TryGetDecimal(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLineInterpolated($"if (reader.TokenType == global::System.Text.Json.JsonTokenType.Number && reader.TryGetDecimal(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
+            break;
+
+         case AuditPropertyTypeKind.Char:
+            writer.WriteLineInterpolated($"if (reader.TokenType == global::System.Text.Json.JsonTokenType.String && reader.GetString() is {{ Length: 1 }} __ch{readCounter}) {targetVar} = __ch{readCounter++}[0];");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
 
          case AuditPropertyTypeKind.Guid:
-            writer.WriteLineInterpolated($"if (reader.TryGetGuid(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLineInterpolated($"if (reader.TokenType == global::System.Text.Json.JsonTokenType.String && reader.TryGetGuid(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
 
          case AuditPropertyTypeKind.DateTime:
-            writer.WriteLineInterpolated($"if (reader.TryGetDateTime(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLineInterpolated($"if (reader.TokenType == global::System.Text.Json.JsonTokenType.String && reader.TryGetDateTime(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
 
          case AuditPropertyTypeKind.DateTimeOffset:
-            writer.WriteLineInterpolated($"if (reader.TryGetDateTimeOffset(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLineInterpolated($"if (reader.TokenType == global::System.Text.Json.JsonTokenType.String && reader.TryGetDateTimeOffset(out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
 
          case AuditPropertyTypeKind.TimeSpan:
             writer.WriteLineInterpolated(
                $"if (reader.TokenType == global::System.Text.Json.JsonTokenType.String && global::System.TimeSpan.TryParseExact(reader.GetString(), \"c\", global::System.Globalization.CultureInfo.InvariantCulture, out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
 
          case AuditPropertyTypeKind.DateOnly:
             writer.WriteLineInterpolated(
                $"if (reader.TokenType == global::System.Text.Json.JsonTokenType.String && global::System.DateOnly.TryParseExact(reader.GetString(), \"O\", global::System.Globalization.CultureInfo.InvariantCulture, global::System.Globalization.DateTimeStyles.None, out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
 
          case AuditPropertyTypeKind.TimeOnly:
             writer.WriteLineInterpolated(
                $"if (reader.TokenType == global::System.Text.Json.JsonTokenType.String && global::System.TimeOnly.TryParseExact(reader.GetString(), \"O\", global::System.Globalization.CultureInfo.InvariantCulture, global::System.Globalization.DateTimeStyles.None, out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
 
          case AuditPropertyTypeKind.Enum:
             writer.WriteLineInterpolated(
                $"if (reader.TokenType == global::System.Text.Json.JsonTokenType.String && global::System.Enum.TryParse<{kind.UnderlyingFqn}>(reader.GetString(), ignoreCase: true, out var __v{readCounter})) {targetVar} = __v{readCounter++};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
 
          case AuditPropertyTypeKind.ParsableString:
@@ -598,6 +850,7 @@ internal static class AuditJsonEmissionHelper
 
             writer.WriteLineInterpolated(
                $"if (reader.TokenType == global::System.Text.Json.JsonTokenType.String && __TryParse<{kind.UnderlyingFqn}>(reader.GetString(), out var __v{id})) {targetVar} = __v{id};");
+            writer.WriteLine("else if (reader.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) reader.Skip();");
             break;
          }
 
@@ -632,6 +885,10 @@ internal static class AuditJsonEmissionHelper
             }
 
             writer.CloseBody();
+            writer.WriteLine("else if (reader.TokenType == global::System.Text.Json.JsonTokenType.StartObject)");
+            writer.OpenBody();
+            writer.WriteLine("reader.Skip();");
+            writer.CloseBody();
             break;
          }
 
@@ -655,6 +912,10 @@ internal static class AuditJsonEmissionHelper
             writer.CloseBody();
             writer.WriteLineInterpolated($"{targetVar} = {dictVar};");
             writer.CloseBody();
+            writer.WriteLine("else if (reader.TokenType == global::System.Text.Json.JsonTokenType.StartArray)");
+            writer.OpenBody();
+            writer.WriteLine("reader.Skip();");
+            writer.CloseBody();
             break;
          }
 
@@ -669,6 +930,10 @@ internal static class AuditJsonEmissionHelper
                kind.NestedProperties,
                targetVar,
                ref readCounter);
+            writer.CloseBody();
+            writer.WriteLine("else if (reader.TokenType == global::System.Text.Json.JsonTokenType.StartArray)");
+            writer.OpenBody();
+            writer.WriteLine("reader.Skip();");
             writer.CloseBody();
             break;
 

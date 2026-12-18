@@ -23,14 +23,15 @@ internal sealed class AuditEventRenderer(SourceProductionContext context) : Code
       {
          AuditCodeFormattingHelper.WriteGeneratorHeader(ref writer, GeneratorName, GeneratorVersion);
 
-         var selfInterface = $"global::Beskar.Audit.Contracts.Interfaces.IAuditEvent<{Spec.Header.SelfTypeName}>";
+         var safeSelfName = AuditCodeFormattingHelper.EscapeIdentifier(Spec.Header.SelfTypeName);
+         var selfInterface = $"global::Beskar.Audit.Contracts.Interfaces.IAuditEvent<{safeSelfName}>";
          AuditCodeFormattingHelper.OpenTypeContainers(ref writer, Spec.Header, selfInterface);
 
          WriteConstantsAndInterfaceProperties(ref writer, selfInterface);
          WriteExtractMetadata(ref writer, out var subjectIdExpression);
          WritePayloadJson(ref writer, subjectIdExpression);
          WriteFormatMessage(ref writer);
-         WriteTryReadPayloadJson(ref writer);
+         WriteTryReadPayloadJson(ref writer, safeSelfName);
 
          AuditCodeFormattingHelper.CloseTypeContainers(ref writer, Spec.Header);
 
@@ -79,7 +80,8 @@ internal sealed class AuditEventRenderer(SourceProductionContext context) : Code
          if (subjectProp is null && p.IsSubject) subjectProp = p;
       }
 
-      subjectProp ??= targetProp ?? actorProp;
+      subjectProp ??= (targetProp is { IsPersonalData: false, IsIgnored: false } ? targetProp : null)
+         ?? (actorProp is { IsPersonalData: false, IsIgnored: false } ? actorProp : null);
 
       var scopeTypeExpr = scopeProp is not null
          ? AuditCodeFormattingHelper.FormatLiteral(scopeProp.ExplicitScopeType ?? Spec.DefaultScopeType ?? Spec.Category)
@@ -87,27 +89,64 @@ internal sealed class AuditEventRenderer(SourceProductionContext context) : Code
             ? AuditCodeFormattingHelper.FormatLiteral(Spec.DefaultScopeType)
             : "null";
 
-      var scopeIdExpr = scopeProp is not null
-         ? AuditCodeFormattingHelper.EmitToInvariantString("this." + scopeProp.Name, scopeProp.TypeKind)
-         : "null";
+      var scopeIdPlainExpr = EmitMetadataRoleExpression(scopeProp, withRedactor: false);
+      var actorIdPlainExpr = EmitMetadataRoleExpression(actorProp, withRedactor: false);
+      var targetIdPlainExpr = EmitMetadataRoleExpression(targetProp, withRedactor: false);
+      var subjectIdPlainExpr = EmitMetadataRoleExpression(subjectProp, withRedactor: false);
 
-      var actorIdExpr = actorProp is not null
-         ? AuditCodeFormattingHelper.EmitToInvariantString("this." + actorProp.Name, actorProp.TypeKind)
-         : "null";
-
-      var targetIdExpr = targetProp is not null
-         ? AuditCodeFormattingHelper.EmitToInvariantString("this." + targetProp.Name, targetProp.TypeKind)
-         : "null";
-
-      subjectIdExpression = subjectProp is not null
-         ? AuditCodeFormattingHelper.EmitToInvariantString("this." + subjectProp.Name, subjectProp.TypeKind)
-         : "null";
+      var scopeIdRedactedExpr = EmitMetadataRoleExpression(scopeProp, withRedactor: true);
+      var actorIdRedactedExpr = EmitMetadataRoleExpression(actorProp, withRedactor: true);
+      var targetIdRedactedExpr = EmitMetadataRoleExpression(targetProp, withRedactor: true);
+      subjectIdExpression = EmitMetadataRoleExpression(subjectProp, withRedactor: true);
 
       writer.WriteLine("public global::Beskar.Audit.Contracts.Primitives.AuditEventMetadata ExtractMetadata()");
       writer.UpIndent();
-      writer.WriteLineInterpolated($"=> new global::Beskar.Audit.Contracts.Primitives.AuditEventMetadata({scopeTypeExpr}, {scopeIdExpr}, {actorIdExpr}, {targetIdExpr}, {subjectIdExpression});");
+      writer.WriteLineInterpolated($"=> new global::Beskar.Audit.Contracts.Primitives.AuditEventMetadata({scopeTypeExpr}, {scopeIdPlainExpr}, {actorIdPlainExpr}, {targetIdPlainExpr}, {subjectIdPlainExpr});");
       writer.DownIndent();
       writer.WriteLine();
+
+      writer.WriteLine("public global::Beskar.Audit.Contracts.Primitives.AuditEventMetadata ExtractMetadata(global::Beskar.Audit.Contracts.Interfaces.IAuditRedactor redactor)");
+      writer.UpIndent();
+      writer.WriteLineInterpolated($"=> new global::Beskar.Audit.Contracts.Primitives.AuditEventMetadata({scopeTypeExpr}, {scopeIdRedactedExpr}, {actorIdRedactedExpr}, {targetIdRedactedExpr}, {subjectIdExpression});");
+      writer.DownIndent();
+      writer.WriteLine();
+   }
+
+   private static string EmitMetadataRoleExpression(AuditPropertySpec? property, bool withRedactor)
+   {
+      if (property is null || property.IsIgnored || property.IsPersonalData)
+      {
+         return "null";
+      }
+
+      var rawExpr = AuditCodeFormattingHelper.EmitToInvariantString(
+         "this." + AuditCodeFormattingHelper.EscapeIdentifier(property.Name),
+         property.TypeKind);
+
+      if (property.IsRedacted)
+      {
+         if (property.RedactMode == 4)
+         {
+            return "null";
+         }
+
+         if (withRedactor)
+         {
+            var maskLiteral = AuditCodeFormattingHelper.FormatLiteral(property.RedactMask);
+            return $"redactor.Redact({rawExpr}, (global::Beskar.Audit.Contracts.Enums.AuditRedactionMode){property.RedactMode}, {maskLiteral})";
+         }
+
+         return property.RedactMode == 0
+            ? $"({rawExpr} is null ? null : {AuditCodeFormattingHelper.FormatLiteral(property.RedactMask)})"
+            : "null";
+      }
+
+      if (property.IsHashed)
+      {
+         return withRedactor ? $"redactor.Hash({rawExpr})" : "null";
+      }
+
+      return rawExpr;
    }
 
    private void WritePayloadJson(ref CodeTextWriter writer, string subjectIdExpression)
@@ -141,7 +180,7 @@ internal sealed class AuditEventRenderer(SourceProductionContext context) : Code
          AuditJsonEmissionHelper.WriteJsonProperty(
             ref writer,
             property.JsonName,
-            "this." + property.Name,
+            "this." + AuditCodeFormattingHelper.EscapeIdentifier(property.Name),
             property,
             "__subjectId",
             ref varCounter);
@@ -249,12 +288,12 @@ internal sealed class AuditEventRenderer(SourceProductionContext context) : Code
       writer.WriteLine();
    }
 
-   private void WriteTryReadPayloadJson(ref CodeTextWriter writer)
+   private void WriteTryReadPayloadJson(ref CodeTextWriter writer, string safeSelfName)
    {
       writer.WriteLineInterpolated($"public static bool TryReadPayloadJson(");
       writer.UpIndent();
       writer.WriteLine("global::System.ReadOnlySpan<byte> utf8Json,");
-      writer.WriteLineInterpolated($"out {Spec.Header.SelfTypeName} value,");
+      writer.WriteLineInterpolated($"out {safeSelfName} value,");
       writer.WriteLine("global::Beskar.Audit.Contracts.Interfaces.IAuditPersonalDataProtector? protector = null)");
       writer.DownIndent();
       writer.OpenBody();
@@ -282,7 +321,7 @@ internal sealed class AuditEventRenderer(SourceProductionContext context) : Code
 
       AuditJsonEmissionHelper.WriteObjectReaderBody(
          ref writer,
-         Spec.Header.SelfTypeName,
+         safeSelfName,
          Spec.HasPositionalConstructor,
          Spec.ConstructorParameterNames,
          Spec.Properties,
