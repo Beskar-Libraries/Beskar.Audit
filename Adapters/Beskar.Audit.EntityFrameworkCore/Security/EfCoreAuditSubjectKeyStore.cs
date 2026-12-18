@@ -21,12 +21,13 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
    private const int HeaderSizeBytes = NonceSizeBytes + TagSizeBytes;
    private const int StackAadThreshold = 256;
 
-   private readonly IDbContextFactory<TContext> _factory;
+   private readonly Func<IDbContextFactory<TContext>> _factoryProvider;
    private readonly TimeProvider _timeProvider;
    private readonly byte[]? _masterKek;
    private readonly ConcurrentDictionary<string, byte[]> _cache = new(StringComparer.Ordinal);
    private readonly Lock _lock = new();
 
+   private IDbContextFactory<TContext>? _resolvedFactory;
    private bool _disposed;
 
    /// <summary>
@@ -37,8 +38,21 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
       IDbContextFactory<TContext> dbFactory,
       ReadOnlySpan<byte> masterKek32 = default,
       TimeProvider? timeProvider = null)
+      : this(
+         () => dbFactory ?? throw new ArgumentNullException(nameof(dbFactory)),
+         masterKek32,
+         timeProvider)
    {
       ArgumentNullException.ThrowIfNull(dbFactory);
+      _resolvedFactory = dbFactory;
+   }
+
+   internal EfCoreAuditSubjectKeyStore(
+      Func<IDbContextFactory<TContext>> dbFactoryProvider,
+      ReadOnlySpan<byte> masterKek32 = default,
+      TimeProvider? timeProvider = null)
+   {
+      ArgumentNullException.ThrowIfNull(dbFactoryProvider);
 
       if (!masterKek32.IsEmpty)
       {
@@ -50,7 +64,7 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
          _masterKek = masterKek32.ToArray();
       }
 
-      _factory = dbFactory;
+      _factoryProvider = dbFactoryProvider;
       _timeProvider = timeProvider ?? TimeProvider.System;
    }
 
@@ -74,7 +88,7 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
             return cached;
          }
 
-         using var db = _factory.CreateDbContext();
+         using var db = CreateDbContext();
 
          var existing = db.Set<AuditSubjectKeyEntity>()
             .AsNoTracking()
@@ -106,7 +120,7 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
          {
             CryptographicOperations.ZeroMemory(dek);
 
-            using var retryDb = _factory.CreateDbContext();
+            using var retryDb = CreateDbContext();
 
             var racingEntity = retryDb.Set<AuditSubjectKeyEntity>()
                .AsNoTracking()
@@ -133,7 +147,7 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
          return cached;
       }
 
-      using var db = _factory.CreateDbContext();
+      using var db = CreateDbContext();
 
       var existing = db.Set<AuditSubjectKeyEntity>()
          .AsNoTracking()
@@ -169,7 +183,7 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
             CryptographicOperations.ZeroMemory(cached);
          }
 
-         using var db = _factory.CreateDbContext();
+         using var db = CreateDbContext();
 
          var entity = db.Set<AuditSubjectKeyEntity>()
             .FirstOrDefault(k => k.SubjectId == subjectId);
@@ -217,6 +231,12 @@ public sealed class EfCoreAuditSubjectKeyStore<TContext> : IAuditSubjectKeyStore
             CryptographicOperations.ZeroMemory(_masterKek);
          }
       }
+   }
+
+   private TContext CreateDbContext()
+   {
+      var factory = _resolvedFactory ??= _factoryProvider();
+      return factory.CreateDbContext();
    }
 
    private byte[] UnwrapAndCacheExisting(string subjectId, AuditSubjectKeyEntity entity)

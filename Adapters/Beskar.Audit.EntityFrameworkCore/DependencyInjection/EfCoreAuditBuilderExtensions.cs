@@ -141,7 +141,7 @@ public static class EfCoreAuditBuilderExtensions
          var keyCopy = masterKek32 is { Length: 32 } ? [.. masterKek32] : (byte[]?)null;
 
          builder.Services.AddSingleton(provider => new EfCoreAuditSubjectKeyStore<TContext>(
-            provider.GetRequiredService<IDbContextFactory<TContext>>(),
+            provider.GetRequiredService<IDbContextFactory<TContext>>,
             keyCopy,
             provider.GetService<TimeProvider>()));
 

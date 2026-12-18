@@ -24,7 +24,11 @@
     <Project Path="Core/Beskar.Audit/Beskar.Audit.csproj" />
   </Folder>
   <Folder Name="/Documentation/" />
-  <Folder Name="/Examples/" />
+  <Folder Name="/Examples/">
+    <Project Path="Examples/Beskar.Audit.Example.Core/Beskar.Audit.Example.Core.csproj" />
+    <Project Path="Examples/Beskar.Audit.Example.EntityFrameworkCore/Beskar.Audit.Example.EntityFrameworkCore.csproj" />
+    <Project Path="Examples/Beskar.Audit.Example.PostgreSql/Beskar.Audit.Example.PostgreSql.csproj" />
+  </Folder>
   <Folder Name="/Generators/">
     <Project Path="Generators/Beskar.Audit.Generator/Beskar.Audit.Generator.csproj" />
   </Folder>

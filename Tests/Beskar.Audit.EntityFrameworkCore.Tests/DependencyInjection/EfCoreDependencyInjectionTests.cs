@@ -19,7 +19,11 @@ public sealed class EfCoreDependencyInjectionTests
    {
       var dbName = "ef-di-" + Guid.NewGuid().ToString("N");
       var services = new ServiceCollection();
-      services.AddDbContextFactory<TestAuditDbContext>(o => o.UseInMemoryDatabase(dbName));
+      services.AddDbContextFactory<TestAuditDbContext>((sp, o) =>
+      {
+         o.UseInMemoryDatabase(dbName);
+         o.AddInterceptors(sp.GetRequiredService<BeskarAuditSaveChangesInterceptor>());
+      });
 
       var kek = Enumerable.Range(1, 32).Select(static i => (byte)i).ToArray();
       var relayTarget = new InMemoryAuditSink();
@@ -27,6 +31,7 @@ public sealed class EfCoreDependencyInjectionTests
       var builder = services.AddBeskarAudit()
          .AddEfCoreFactorySink<TestAuditDbContext>(o => o.EnableOutbox = true, registerAsReader: true)
          .AddEfCoreSubjectKeyStore<TestAuditDbContext>(kek)
+         .UseCryptoShredding()
          .AddEfCoreSaveChangesInterceptor(o => o.EnableOutbox = true)
          .AddEfCoreOutboxRelay<TestAuditDbContext>(relayTarget, o => o.BatchSize = 50);
 
