@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Text;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Text.Json.Serialization;
 using Beskar.Memory.Extensions;
 
 namespace Beskar.Audit.Contracts.Primitives;
@@ -9,8 +10,8 @@ namespace Beskar.Audit.Contracts.Primitives;
 /// <summary>
 /// Opaque URL-safe keyset pagination cursor encoding <c>(OccurredAtUtcTicks, RecordId)</c> without intermediate allocations.
 /// </summary>
-public readonly record struct AuditCursor(long OccurredAtUtcTicks, AuditRecordId RecordId)
-   : ISpanFormattable, ISpanParsable<AuditCursor>
+[JsonConverter(typeof(AuditCursorJsonConverter))]
+public readonly record struct AuditCursor : ISpanFormattable, ISpanParsable<AuditCursor>
 {
    /// <summary>Binary payload size in bytes (<c>8</c> timestamp ticks + <c>16</c> UUID bytes).</summary>
    public const int RawByteLength = 24;
@@ -18,8 +19,35 @@ public readonly record struct AuditCursor(long OccurredAtUtcTicks, AuditRecordId
    /// <summary>Fixed character length of the URL-safe Base64 encoded cursor.</summary>
    public const int EncodedCharLength = 32;
 
+   /// <summary>UTC timestamp ticks encoded in this cursor.</summary>
+   public long OccurredAtUtcTicks { get; }
+
+   /// <summary>Audit record identifier encoded as the tie-breaker in this cursor.</summary>
+   public AuditRecordId RecordId { get; }
+
    /// <summary>Gets the UTC timestamp represented by this cursor.</summary>
    public DateTimeOffset OccurredAtUtc => new(OccurredAtUtcTicks, TimeSpan.Zero);
+
+   /// <summary>Creates a cursor validating that <paramref name="occurredAtUtcTicks"/> is within valid UTC bounds.</summary>
+   public AuditCursor(long occurredAtUtcTicks, AuditRecordId recordId)
+   {
+      if (occurredAtUtcTicks < DateTimeOffset.MinValue.UtcTicks || occurredAtUtcTicks > DateTimeOffset.MaxValue.UtcTicks)
+      {
+         throw new ArgumentOutOfRangeException(
+            nameof(occurredAtUtcTicks),
+            "Cursor timestamp ticks must be within valid DateTimeOffset UTC bounds.");
+      }
+
+      OccurredAtUtcTicks = occurredAtUtcTicks;
+      RecordId = recordId;
+   }
+
+   /// <summary>Deconstructs this cursor into its UTC ticks and record identifier.</summary>
+   public void Deconstruct(out long occurredAtUtcTicks, out AuditRecordId recordId)
+   {
+      occurredAtUtcTicks = OccurredAtUtcTicks;
+      recordId = RecordId;
+   }
 
    /// <summary>Creates a cursor from a UTC timestamp and audit record identifier.</summary>
    public static AuditCursor From(DateTimeOffset occurredAtUtc, AuditRecordId recordId)

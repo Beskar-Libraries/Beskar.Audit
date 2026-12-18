@@ -185,6 +185,28 @@ public ref struct AuditExtraFieldsWriter(Utf8JsonWriter writer)
    /// <summary>Writes a validated raw UTF-8 JSON value under <paramref name="name"/>.</summary>
    public void AddRawJson(ReadOnlySpan<char> name, ReadOnlySpan<byte> utf8JsonValue)
    {
+      if (utf8JsonValue.IsEmpty)
+      {
+         throw new JsonException("Raw JSON value cannot be empty.");
+      }
+
+      var validator = new Utf8JsonReader(utf8JsonValue);
+
+      if (!validator.Read())
+      {
+         throw new JsonException("Raw JSON value is invalid.");
+      }
+
+      if (validator.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+      {
+         validator.Skip();
+      }
+
+      if (validator.Read())
+      {
+         throw new JsonException("Raw JSON value contains unexpected trailing tokens.");
+      }
+
       _writer.WritePropertyName(name);
       _writer.WriteRawValue(utf8JsonValue, skipInputValidation: false);
       _count++;

@@ -45,8 +45,15 @@ public sealed record AuditStateSnapshot(
          for (var i = 0; i < keys.Length; i++)
          {
             var key = keys[i];
+            var rawJson = Fields[key].RawJson;
+
+            if (string.IsNullOrWhiteSpace(rawJson))
+            {
+               throw new JsonException($"Field '{key}' contains an empty or null raw JSON value.");
+            }
+
             writer.WritePropertyName(key);
-            writer.WriteRawValue(Fields[key].RawJson, skipInputValidation: true);
+            writer.WriteRawValue(rawJson, skipInputValidation: false);
          }
 
          writer.WriteEndObject();

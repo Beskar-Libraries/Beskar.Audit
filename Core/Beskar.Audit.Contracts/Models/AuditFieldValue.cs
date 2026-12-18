@@ -21,8 +21,22 @@ public readonly record struct AuditFieldValue(string RawJson, JsonValueKind Kind
 
       if (Kind == JsonValueKind.String)
       {
-         using var doc = JsonDocument.Parse(RawJson);
-         return doc.RootElement.GetString();
+         if (string.IsNullOrEmpty(RawJson))
+         {
+            return null;
+         }
+
+         try
+         {
+            using var doc = JsonDocument.Parse(RawJson);
+            return doc.RootElement.ValueKind == JsonValueKind.String
+               ? doc.RootElement.GetString()
+               : RawJson;
+         }
+         catch (JsonException)
+         {
+            return RawJson;
+         }
       }
 
       return RawJson;
@@ -39,6 +53,7 @@ public readonly record struct AuditFieldValue(string RawJson, JsonValueKind Kind
    public double? AsDouble()
       => Kind == JsonValueKind.Number
          && double.TryParse(RawJson.AsSpan(), NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
+         && double.IsFinite(value)
          ? value
          : null;
 

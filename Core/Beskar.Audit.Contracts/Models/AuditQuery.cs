@@ -58,7 +58,10 @@ public sealed class AuditQuery
 
    /// <summary>Returns a copy of this query strictly bound to the specified scope.</summary>
    public AuditQuery CloneWithScope(string? scopeType, string scopeId)
-      => new()
+   {
+      ArgumentException.ThrowIfNullOrWhiteSpace(scopeId);
+
+      return new()
       {
          ScopeType = scopeType,
          ScopeId = scopeId,
@@ -66,7 +69,7 @@ public sealed class AuditQuery
          TargetId = TargetId,
          SubjectId = SubjectId,
          Category = Category,
-         EventCodes = EventCodes,
+         EventCodes = EventCodes is null ? null : [.. EventCodes],
          MinSeverity = MinSeverity,
          FromUtc = FromUtc,
          ToUtc = ToUtc,
@@ -77,4 +80,5 @@ public sealed class AuditQuery
          Limit = Limit,
          Cursor = Cursor
       };
+   }
 }

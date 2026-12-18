@@ -5,8 +5,7 @@ namespace Beskar.Audit.Contracts.Primitives;
 /// <summary>
 /// Normalized partition and ownership key pairing a scope type and scope identifier (for example, <c>guild:42</c>).
 /// </summary>
-public readonly record struct AuditScopeKey(string? ScopeType, string? ScopeId)
-   : ISpanFormattable, ISpanParsable<AuditScopeKey>
+public readonly record struct AuditScopeKey : ISpanFormattable, ISpanParsable<AuditScopeKey>
 {
    /// <summary>Canonical string representation used when an audit record is unscoped.</summary>
    public const string GlobalCanonicalValue = "_global";
@@ -14,8 +13,63 @@ public readonly record struct AuditScopeKey(string? ScopeType, string? ScopeId)
    /// <summary>Represents the unscoped global partition.</summary>
    public static AuditScopeKey Global { get; } = new(null, null);
 
+   /// <summary>Normalized optional scope type, or <c>null</c> for global or untyped scopes.</summary>
+   public string? ScopeType { get; }
+
+   /// <summary>Normalized optional scope identifier, or <c>null</c> for the global partition.</summary>
+   public string? ScopeId { get; }
+
    /// <summary>Gets whether this key represents the unscoped global partition.</summary>
    public bool IsGlobal => string.IsNullOrWhiteSpace(ScopeId);
+
+   /// <summary>Creates a normalized scope key from <paramref name="scopeType"/> and <paramref name="scopeId"/>.</summary>
+   public AuditScopeKey(string? scopeType, string? scopeId)
+   {
+      if (string.IsNullOrWhiteSpace(scopeId))
+      {
+         ScopeType = null;
+         ScopeId = null;
+         return;
+      }
+
+      ScopeType = string.IsNullOrWhiteSpace(scopeType) ? null : scopeType.Trim();
+      ScopeId = scopeId.Trim();
+   }
+
+   /// <summary>Deconstructs this scope key into its normalized <paramref name="scopeType"/> and <paramref name="scopeId"/>.</summary>
+   public void Deconstruct(out string? scopeType, out string? scopeId)
+   {
+      scopeType = ScopeType;
+      scopeId = ScopeId;
+   }
+
+   /// <inheritdoc />
+   public bool Equals(AuditScopeKey other)
+   {
+      if (IsGlobal && other.IsGlobal)
+      {
+         return true;
+      }
+
+      if (IsGlobal != other.IsGlobal)
+      {
+         return false;
+      }
+
+      return string.Equals(ScopeType, other.ScopeType, StringComparison.Ordinal)
+         && string.Equals(ScopeId, other.ScopeId, StringComparison.Ordinal);
+   }
+
+   /// <inheritdoc />
+   public override int GetHashCode()
+   {
+      if (IsGlobal)
+      {
+         return HashCode.Combine((string?)null, (string?)null);
+      }
+
+      return HashCode.Combine(ScopeType, ScopeId);
+   }
 
    /// <summary>Computes a deterministic, allocation-free FNV-1a 32-bit hash suitable for shard partitioning.</summary>
    public uint ComputeShardHash()
@@ -132,7 +186,11 @@ public readonly record struct AuditScopeKey(string? ScopeType, string? ScopeId)
    /// <inheritdoc />
    public static AuditScopeKey Parse(ReadOnlySpan<char> s, IFormatProvider? provider)
    {
-      TryParse(s, provider, out var result);
+      if (!TryParse(s, provider, out var result))
+      {
+         throw new FormatException("Invalid Beskar.Audit scope key format.");
+      }
+
       return result;
    }
 

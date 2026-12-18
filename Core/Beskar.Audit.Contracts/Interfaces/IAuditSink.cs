@@ -13,8 +13,12 @@ public interface IAuditSink
    /// <summary>Writes a batch of audit records to the sink.</summary>
    public async ValueTask WriteBatchAsync(IReadOnlyList<AuditRecord> records, CancellationToken ct = default)
    {
+      ArgumentNullException.ThrowIfNull(records);
+      ct.ThrowIfCancellationRequested();
+
       for (var i = 0; i < records.Count; i++)
       {
+         ct.ThrowIfCancellationRequested();
          await WriteAsync(records[i], ct).ConfigureAwait(false);
       }
    }

@@ -2,14 +2,18 @@ using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text.Json.Serialization;
 
 namespace Beskar.Audit.Contracts.Primitives;
 
 /// <summary>
 /// Strongly-typed lowercase hexadecimal SHA-256 audit chain digest with constant-time equality comparison.
 /// </summary>
+[JsonConverter(typeof(AuditHashJsonConverter))]
 public readonly record struct AuditHash : ISpanFormattable, ISpanParsable<AuditHash>
 {
+   private readonly string? _value;
+
    /// <summary>Raw binary length of a SHA-256 hash in bytes.</summary>
    public const int ByteLength = 32;
 
@@ -23,17 +27,17 @@ public readonly record struct AuditHash : ISpanFormattable, ISpanParsable<AuditH
    public static AuditHash Empty { get; } = default;
 
    /// <summary>Normalized 64-character lowercase hexadecimal hash string, or empty when unset.</summary>
-   public string Value { get; }
+   public string Value => _value ?? string.Empty;
 
    /// <summary>Gets whether this hash has not been computed.</summary>
-   public bool IsEmpty => string.IsNullOrEmpty(Value);
+   public bool IsEmpty => string.IsNullOrEmpty(_value);
 
    /// <summary>Gets whether this hash equals the all-zero genesis digest.</summary>
    public bool IsGenesis => Equals(Genesis);
 
    private AuditHash(string normalizedHex)
    {
-      Value = normalizedHex;
+      _value = normalizedHex;
    }
 
    /// <summary>Creates an <see cref="AuditHash"/> from a 32-byte SHA-256 digest span.</summary>
@@ -82,11 +86,11 @@ public readonly record struct AuditHash : ISpanFormattable, ISpanParsable<AuditH
 
    /// <inheritdoc />
    public override int GetHashCode()
-      => StringComparer.Ordinal.GetHashCode(Value ?? string.Empty);
+      => StringComparer.Ordinal.GetHashCode(Value);
 
    /// <inheritdoc />
    public override string ToString()
-      => Value ?? string.Empty;
+      => Value;
 
    /// <inheritdoc />
    public string ToString(string? format, IFormatProvider? formatProvider)

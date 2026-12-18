@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using Beskar.Audit.Contracts.Primitives;
 
 namespace Beskar.Audit.Contracts.Models;
@@ -25,10 +26,12 @@ public sealed class AuditHydratedPage(
       resolved ?? throw new ArgumentNullException(nameof(resolved));
 
    /// <summary>Looks up a hydrated entity card by logical type and identifier.</summary>
-   public bool TryResolve(string entityType, string? id, out AuditResolvedEntity? entity)
+   public bool TryResolve(string entityType, string? id, [NotNullWhen(true)] out AuditResolvedEntity? entity)
    {
-      if (!string.IsNullOrEmpty(id)
+      if (!string.IsNullOrEmpty(entityType)
+         && !string.IsNullOrEmpty(id)
          && Resolved.TryGetValue(entityType, out var bucket)
+         && bucket is not null
          && bucket.TryGetValue(id, out entity))
       {
          return true;

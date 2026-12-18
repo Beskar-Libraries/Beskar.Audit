@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+
 namespace Beskar.Audit.Contracts.Models;
 
 /// <summary>
@@ -30,7 +32,7 @@ public sealed class AuditResolvedEntity
    public object? Raw { get; init; }
 
    /// <summary>Attempts to retrieve <see cref="Raw"/> cast to <typeparamref name="T"/>.</summary>
-   public bool TryGetRaw<T>(out T? value)
+   public bool TryGetRaw<T>([MaybeNullWhen(false)] out T value)
    {
       if (Raw is T typed)
       {

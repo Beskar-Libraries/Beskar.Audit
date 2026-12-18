@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using Beskar.Audit.Contracts.Enums;
@@ -11,11 +12,11 @@ namespace Beskar.Audit.Contracts.Models;
 /// </summary>
 public sealed class AuditRecord
 {
-   private static readonly ReadOnlyMemory<byte> EmptyJsonObjectUtf8 = "{}"u8.ToArray();
+   private static readonly byte[] EmptyJsonObjectUtf8 = "{}"u8.ToArray();
 
-   private ReadOnlyMemory<byte> _payloadUtf8;
+   private byte[]? _payloadUtf8;
    private string? _payloadJson;
-   private ReadOnlyMemory<byte> _extraUtf8;
+   private byte[]? _extraUtf8;
    private string? _extraJson;
 
    /// <summary>Unique time-ordered record identifier.</summary>
@@ -62,26 +63,43 @@ public sealed class AuditRecord
    {
       get
       {
-         if (!_payloadUtf8.IsEmpty)
+         var cached = Volatile.Read(ref _payloadUtf8);
+
+         if (cached is { Length: > 0 })
          {
-            return _payloadUtf8;
+            return cached;
          }
 
-         if (!string.IsNullOrEmpty(_payloadJson))
+         var json = Volatile.Read(ref _payloadJson);
+
+         if (!string.IsNullOrEmpty(json))
          {
-            _payloadUtf8 = Encoding.UTF8.GetBytes(_payloadJson);
-            return _payloadUtf8;
+            var encoded = Encoding.UTF8.GetBytes(json);
+            Volatile.Write(ref _payloadUtf8, encoded);
+            return encoded;
          }
 
          return EmptyJsonObjectUtf8;
       }
-      init => _payloadUtf8 = value;
+      init => _payloadUtf8 = MaterializeBytes(value);
    }
 
    /// <summary>UTF-16 JSON payload string materialized lazily when accessed.</summary>
    public string PayloadJson
    {
-      get => _payloadJson ??= Encoding.UTF8.GetString(PayloadUtf8.Span);
+      get
+      {
+         var cached = Volatile.Read(ref _payloadJson);
+
+         if (cached is not null)
+         {
+            return cached;
+         }
+
+         var decoded = Encoding.UTF8.GetString(PayloadUtf8.Span);
+         Volatile.Write(ref _payloadJson, decoded);
+         return decoded;
+      }
       init => _payloadJson = value;
    }
 
@@ -90,20 +108,25 @@ public sealed class AuditRecord
    {
       get
       {
-         if (!_extraUtf8.IsEmpty)
+         var cached = Volatile.Read(ref _extraUtf8);
+
+         if (cached is { Length: > 0 })
          {
-            return _extraUtf8;
+            return cached;
          }
 
-         if (!string.IsNullOrEmpty(_extraJson))
+         var json = Volatile.Read(ref _extraJson);
+
+         if (!string.IsNullOrEmpty(json))
          {
-            _extraUtf8 = Encoding.UTF8.GetBytes(_extraJson);
-            return _extraUtf8;
+            var encoded = Encoding.UTF8.GetBytes(json);
+            Volatile.Write(ref _extraUtf8, encoded);
+            return encoded;
          }
 
          return ReadOnlyMemory<byte>.Empty;
       }
-      init => _extraUtf8 = value;
+      init => _extraUtf8 = MaterializeBytes(value);
    }
 
    /// <summary>Optional UTF-16 JSON string for ad-hoc extra fields materialized lazily.</summary>
@@ -111,17 +134,23 @@ public sealed class AuditRecord
    {
       get
       {
-         if (_extraJson is not null)
+         var cached = Volatile.Read(ref _extraJson);
+
+         if (cached is not null)
          {
-            return _extraJson;
+            return cached;
          }
 
-         if (_extraUtf8.IsEmpty)
+         var utf8 = Volatile.Read(ref _extraUtf8);
+
+         if (utf8 is null || utf8.Length == 0)
          {
             return null;
          }
 
-         return _extraJson = Encoding.UTF8.GetString(_extraUtf8.Span);
+         var decoded = Encoding.UTF8.GetString(utf8);
+         Volatile.Write(ref _extraJson, decoded);
+         return decoded;
       }
       init => _extraJson = value;
    }
@@ -186,50 +215,69 @@ public sealed class AuditRecord
          return false;
       }
 
-      var reader = new Utf8JsonReader(span);
-
-      if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+      try
       {
-         return false;
-      }
+         var reader = new Utf8JsonReader(span);
 
-      while (reader.Read())
-      {
-         if (reader.TokenType == JsonTokenType.EndObject)
+         if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
          {
-            break;
+            return false;
          }
 
-         if (reader.TokenType != JsonTokenType.PropertyName)
+         while (reader.Read())
          {
-            continue;
-         }
-
-         var isMatch = reader.ValueTextEquals(propertyName);
-
-         if (!reader.Read())
-         {
-            break;
-         }
-
-         if (isMatch)
-         {
-            value = reader.TokenType switch
+            if (reader.TokenType == JsonTokenType.EndObject)
             {
-               JsonTokenType.String => reader.GetString(),
-               JsonTokenType.Null => null,
-               JsonTokenType.True => "true",
-               JsonTokenType.False => "false",
-               JsonTokenType.Number => Encoding.UTF8.GetString(reader.ValueSpan),
-               _ => null
-            };
-            return true;
-         }
+               break;
+            }
 
-         if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
-         {
-            reader.Skip();
+            if (reader.TokenType != JsonTokenType.PropertyName)
+            {
+               continue;
+            }
+
+            var isMatch = reader.ValueTextEquals(propertyName);
+
+            if (!reader.Read())
+            {
+               break;
+            }
+
+            if (isMatch)
+            {
+               switch (reader.TokenType)
+               {
+                  case JsonTokenType.String:
+                     value = reader.GetString();
+                     return true;
+                  case JsonTokenType.Null:
+                     value = null;
+                     return true;
+                  case JsonTokenType.True:
+                     value = "true";
+                     return true;
+                  case JsonTokenType.False:
+                     value = "false";
+                     return true;
+                  case JsonTokenType.Number:
+                     value = Encoding.UTF8.GetString(reader.ValueSpan);
+                     return true;
+                  default:
+                     value = null;
+                     return false;
+               }
+            }
+
+            if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+            {
+               reader.Skip();
+            }
          }
+      }
+      catch (JsonException)
+      {
+         value = null;
+         return false;
       }
 
       return false;
@@ -240,7 +288,13 @@ public sealed class AuditRecord
       AuditSequenceNumber scopeSequence,
       AuditHash previousHash,
       AuditHash hash)
-      => new()
+   {
+      var payloadUtf8 = Volatile.Read(ref _payloadUtf8);
+      var payloadJson = Volatile.Read(ref _payloadJson);
+      var extraUtf8 = Volatile.Read(ref _extraUtf8);
+      var extraJson = Volatile.Read(ref _extraJson);
+
+      return new()
       {
          Id = Id,
          OccurredAtUtc = OccurredAtUtc,
@@ -254,10 +308,10 @@ public sealed class AuditRecord
          TargetId = TargetId,
          SubjectId = SubjectId,
          Message = Message,
-         PayloadUtf8 = _payloadUtf8,
-         PayloadJson = _payloadJson!,
-         ExtraUtf8 = _extraUtf8,
-         ExtraJson = _extraJson,
+         _payloadUtf8 = payloadUtf8,
+         _payloadJson = payloadJson,
+         _extraUtf8 = extraUtf8,
+         _extraJson = extraJson,
          TraceId = TraceId,
          CorrelationId = CorrelationId,
          OperationId = OperationId,
@@ -267,4 +321,23 @@ public sealed class AuditRecord
          PreviousHash = previousHash,
          Hash = hash
       };
+   }
+
+   private static byte[]? MaterializeBytes(ReadOnlyMemory<byte> memory)
+   {
+      if (memory.IsEmpty)
+      {
+         return null;
+      }
+
+      if (MemoryMarshal.TryGetArray(memory, out var segment)
+         && segment.Array is not null
+         && segment.Offset == 0
+         && segment.Count == segment.Array.Length)
+      {
+         return segment.Array;
+      }
+
+      return memory.ToArray();
+   }
 }
