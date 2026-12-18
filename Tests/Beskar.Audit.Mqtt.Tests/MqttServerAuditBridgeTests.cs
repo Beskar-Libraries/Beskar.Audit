@@ -173,7 +173,10 @@ public sealed class MqttServerAuditBridgeTests
          ct);
 
       var malformedPayload = "{corrupt"u8.ToArray();
-      var malformedSig = AuditMqttSignature.ComputeSignature(malformedPayload, Encoding.UTF8.GetBytes(secret));
+      var malformedSig = AuditMqttSignature.ComputeSignature(
+         "beskar/audit/guild/g-42/security/corrupt",
+         malformedPayload,
+         Encoding.UTF8.GetBytes(secret));
 
       var malformedResult = await publisher.PublishAsync(
          PublishOptions.Create()

@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading.Channels;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Interfaces;
 using Beskar.Audit.Contracts.Models;
@@ -9,7 +10,9 @@ using Beskar.Audit.Mqtt.Enums;
 using Beskar.Audit.Mqtt.Models;
 using Beskar.Audit.Mqtt.Options;
 using Beskar.Audit.Mqtt.Serialization;
+using Beskar.Mqtt.Common.Handlers.Contexts;
 using Beskar.Mqtt.Common.Interfaces;
+using Beskar.Mqtt.Protocol.Collections;
 
 namespace Beskar.Audit.Mqtt.Receivers;
 
@@ -19,6 +22,8 @@ namespace Beskar.Audit.Mqtt.Receivers;
 /// </summary>
 public static class MqttAuditClientExtensions
 {
+   private const int DefaultSubscriptionChannelCapacity = 1024;
+
    extension(IMqttClient client)
    {
       /// <summary>
@@ -36,12 +41,6 @@ public static class MqttAuditClientExtensions
          ArgumentNullException.ThrowIfNull(client);
 
          var resolved = options ?? new MqttAuditReceiverOptions();
-         var effectiveFilter = !string.IsNullOrWhiteSpace(topicFilter)
-            ? topicFilter
-            : scopeFilter is { IsGlobal: false } scoped
-               ? resolved.TopicConvention.BuildScopeFilter(scoped)
-               : resolved.TopicConvention.BuildAllFilter();
-
          var headerName = string.IsNullOrWhiteSpace(resolved.SignatureHeaderName)
             ? AuditMqttHeaderNames.DefaultSignatureHeader
             : resolved.SignatureHeaderName;
@@ -51,64 +50,45 @@ public static class MqttAuditClientExtensions
             ? Encoding.UTF8.GetBytes(resolved.HmacSecret)
             : null;
 
-         var decoded = new List<AuditRecord>(4);
-
          try
          {
+            if (string.IsNullOrWhiteSpace(topicFilter) && scopeFilter is { IsGlobal: false } scoped)
+            {
+               await foreach (var record in SubscribeScopedStreamAsync(
+                  client,
+                  resolved,
+                  scoped,
+                  minSeverity,
+                  signatureHeaderUtf8,
+                  hmacKey,
+                  ct).ConfigureAwait(false))
+               {
+                  yield return record;
+               }
+
+               yield break;
+            }
+
+            var effectiveFilter = !string.IsNullOrWhiteSpace(topicFilter)
+               ? topicFilter
+               : resolved.TopicConvention.BuildAllFilter();
+
+            var decoded = new List<AuditRecord>(4);
+
             await foreach (var message in client
                .SubscribeStream(effectiveFilter, resolved.QualityOfService, resolved.StreamOptions, ct)
                .ConfigureAwait(false))
             {
-               if (hmacKey is not null)
+               if (!TryDecodeValidatedMessage(message.Topic, message.Payload.Span, message.UserProperties, resolved, signatureHeaderUtf8, hmacKey, decoded))
                {
-                  if (!AuditMqttSignature.TryGetUserPropertyValue(message.UserProperties, signatureHeaderUtf8, out var sig))
-                  {
-                     resolved.OnRejectedMessage?.Invoke(new MqttAuditMessageRejectedEvent(
-                        message.Topic,
-                        null,
-                        MqttAuditRejectReason.MissingSignature,
-                        "Incoming MQTT audit stream message is missing the required HMAC signature header."));
-                     continue;
-                  }
-
-                  if (!AuditMqttSignature.VerifySignature(message.Payload.Span, sig.Span, hmacKey))
-                  {
-                     resolved.OnRejectedMessage?.Invoke(new MqttAuditMessageRejectedEvent(
-                        message.Topic,
-                        null,
-                        MqttAuditRejectReason.InvalidSignature,
-                        "Incoming MQTT audit stream message failed HMAC-SHA256 signature verification."));
-                     continue;
-                  }
-               }
-
-               decoded.Clear();
-               AuditMqttWireCodec.TryDeserializePayload(message.Payload.Span, decoded, out var failedLines);
-
-               if (decoded.Count == 0 || failedLines > 0)
-               {
-                  resolved.OnRejectedMessage?.Invoke(new MqttAuditMessageRejectedEvent(
-                     message.Topic,
-                     null,
-                     MqttAuditRejectReason.MalformedPayload,
-                     "Incoming MQTT audit stream message contained malformed JSON/NDJSON."));
+                  continue;
                }
 
                for (var i = 0; i < decoded.Count; i++)
                {
                   var record = decoded[i];
 
-                  if (scopeFilter.HasValue && !record.ScopeKey.Equals(scopeFilter.Value))
-                  {
-                     continue;
-                  }
-
-                  if (minSeverity.HasValue && record.Severity < minSeverity.Value)
-                  {
-                     continue;
-                  }
-
-                  if (resolved.Filter is not null && !resolved.Filter(record))
+                  if (!MatchesFilters(record, resolved, scopeFilter, minSeverity))
                   {
                      continue;
                   }
@@ -161,5 +141,169 @@ public static class MqttAuditClientExtensions
 
          return receiver;
       }
+   }
+
+   private static async IAsyncEnumerable<AuditRecord> SubscribeScopedStreamAsync(
+      IMqttClient client,
+      MqttAuditReceiverOptions resolved,
+      AuditScopeKey scoped,
+      AuditSeverity? minSeverity,
+      byte[] signatureHeaderUtf8,
+      byte[]? hmacKey,
+      [EnumeratorCancellation] CancellationToken ct)
+   {
+      var channel = Channel.CreateBounded<AuditRecord>(
+         new BoundedChannelOptions(DefaultSubscriptionChannelCapacity)
+         {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.Wait
+         });
+
+      var scopeTopicFilter = resolved.TopicConvention.BuildScopeFilter(scoped);
+      var batchTopicFilter = resolved.TopicConvention.BatchTopic;
+
+      IAsyncDisposable? batchSubscription = null;
+      IAsyncDisposable? scopeSubscription = null;
+
+      try
+      {
+         async ValueTask HandleIncomingAsync(MessageReceiveContext context, CancellationToken handlerToken)
+         {
+            if (ct.IsCancellationRequested)
+            {
+               return;
+            }
+
+            var decoded = new List<AuditRecord>(4);
+
+            if (!TryDecodeValidatedMessage(context.Message.Topic, context.Message.Payload.Span, context.Message.UserProperties, resolved, signatureHeaderUtf8, hmacKey, decoded))
+            {
+               return;
+            }
+
+            for (var i = 0; i < decoded.Count; i++)
+            {
+               var record = decoded[i];
+
+               if (!MatchesFilters(record, resolved, scoped, minSeverity))
+               {
+                  continue;
+               }
+
+               try
+               {
+                  await channel.Writer.WriteAsync(record, ct).ConfigureAwait(false);
+               }
+               catch (ChannelClosedException)
+               {
+                  return;
+               }
+               catch (OperationCanceledException)
+               {
+                  return;
+               }
+            }
+         }
+
+         batchSubscription = await client
+            .SubscribeTopicAsync(batchTopicFilter, HandleIncomingAsync, resolved.QualityOfService, ct)
+            .ConfigureAwait(false);
+
+         scopeSubscription = await client
+            .SubscribeTopicAsync(scopeTopicFilter, HandleIncomingAsync, resolved.QualityOfService, ct)
+            .ConfigureAwait(false);
+
+         await foreach (var record in channel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+         {
+            yield return record;
+         }
+      }
+      finally
+      {
+         channel.Writer.TryComplete();
+
+         if (scopeSubscription is not null)
+         {
+            await scopeSubscription.DisposeAsync().ConfigureAwait(false);
+         }
+
+         if (batchSubscription is not null)
+         {
+            await batchSubscription.DisposeAsync().ConfigureAwait(false);
+         }
+      }
+   }
+
+   private static bool TryDecodeValidatedMessage(
+      string topic,
+      ReadOnlySpan<byte> payload,
+      UserPropertyCollection userProperties,
+      MqttAuditReceiverOptions resolved,
+      byte[] signatureHeaderUtf8,
+      byte[]? hmacKey,
+      List<AuditRecord> decoded)
+   {
+      if (hmacKey is not null)
+      {
+         if (!AuditMqttSignature.TryGetUserPropertyValue(userProperties, signatureHeaderUtf8, out var sig))
+         {
+            resolved.OnRejectedMessage?.Invoke(new MqttAuditMessageRejectedEvent(
+               topic,
+               null,
+               MqttAuditRejectReason.MissingSignature,
+               "Incoming MQTT audit stream message is missing the required HMAC signature header."));
+            return false;
+         }
+
+         if (!AuditMqttSignature.VerifySignature(topic.AsSpan(), payload, sig.Span, hmacKey))
+         {
+            resolved.OnRejectedMessage?.Invoke(new MqttAuditMessageRejectedEvent(
+               topic,
+               null,
+               MqttAuditRejectReason.InvalidSignature,
+               "Incoming MQTT audit stream message failed HMAC-SHA256 signature verification."));
+            return false;
+         }
+      }
+
+      decoded.Clear();
+      var allValid = AuditMqttWireCodec.TryDeserializePayload(payload, decoded, out var failedLines);
+
+      if (!allValid || decoded.Count == 0 || failedLines > 0)
+      {
+         resolved.OnRejectedMessage?.Invoke(new MqttAuditMessageRejectedEvent(
+            topic,
+            null,
+            MqttAuditRejectReason.MalformedPayload,
+            "Incoming MQTT audit stream message contained malformed JSON/NDJSON."));
+         return false;
+      }
+
+      return true;
+   }
+
+   private static bool MatchesFilters(
+      AuditRecord record,
+      MqttAuditReceiverOptions resolved,
+      AuditScopeKey? scopeFilter,
+      AuditSeverity? minSeverity)
+   {
+      if (scopeFilter.HasValue && !record.ScopeKey.Equals(scopeFilter.Value))
+      {
+         return false;
+      }
+
+      if (minSeverity.HasValue && record.Severity < minSeverity.Value)
+      {
+         return false;
+      }
+
+      if (resolved.Filter is not null && !resolved.Filter(record))
+      {
+         return false;
+      }
+
+      return true;
    }
 }

@@ -61,7 +61,7 @@ public sealed class MqttAdapterEdgeTests
       payload[validLine.Length] = (byte)'\n';
       corruptLine.CopyTo(payload, validLine.Length + 1);
 
-      var sig = AuditMqttSignature.ComputeSignature(payload, Encoding.UTF8.GetBytes(secret));
+      var sig = AuditMqttSignature.ComputeSignature("beskar/audit/batch", payload, Encoding.UTF8.GetBytes(secret));
 
       var pubResult = await publisher.PublishAsync(
          PublishOptions.Create()
@@ -94,7 +94,10 @@ public sealed class MqttAdapterEdgeTests
 
       var publisher = await harness.ConnectClientAsync("wrong-type-pub");
       var badTypePayload = "{\"code\":123}"u8.ToArray();
-      var sig = AuditMqttSignature.ComputeSignature(badTypePayload, Encoding.UTF8.GetBytes(secret));
+      var sig = AuditMqttSignature.ComputeSignature(
+         "beskar/audit/guild/g-42/security/bad",
+         badTypePayload,
+         Encoding.UTF8.GetBytes(secret));
 
       var pubResult = await publisher.PublishAsync(
          PublishOptions.Create()

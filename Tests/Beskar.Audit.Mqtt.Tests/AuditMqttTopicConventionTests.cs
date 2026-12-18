@@ -45,7 +45,7 @@ public sealed class AuditMqttTopicConventionTests
       var topic = convention.FormatTopic(record);
 
       await Assert.That(convention.TopicPrefix).IsEqualTo("custom/audit");
-      await Assert.That(topic).IsEqualTo("custom/audit/tenant_x/t_1_2_/cat_1/a_b_c_d");
+      await Assert.That(topic).IsEqualTo("custom/audit/tenant%2Bx/t%2F1%232%00/cat%2F1/a%2Fb%2Bc%23d");
    }
 
    [Test]
@@ -56,7 +56,7 @@ public sealed class AuditMqttTopicConventionTests
       await Assert.That(convention.BuildAllFilter()).IsEqualTo("prod/audit/#");
       await Assert.That(convention.BuildScopeFilter("guild", "g-42")).IsEqualTo("prod/audit/guild/g-42/#");
       await Assert.That(convention.BuildScopeFilter(AuditScopeKey.Global)).IsEqualTo("prod/audit/global/_/#");
-      await Assert.That(convention.BuildScopeTypeFilter("guild")).IsEqualTo("prod/audit/guild/#");
+      await Assert.That(convention.BuildScopeTypeFilter("guild")).IsEqualTo("prod/audit/guild/+/#");
       await Assert.That(convention.BuildCategoryFilter("security")).IsEqualTo("prod/audit/+/+/security/#");
       await Assert.That(convention.BuildEventCodeFilter("auth.login")).IsEqualTo("prod/audit/+/+/+/auth.login");
       await Assert.That(convention.BuildBatchFilter()).IsEqualTo("prod/audit/batch");

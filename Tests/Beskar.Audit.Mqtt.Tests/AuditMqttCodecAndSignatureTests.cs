@@ -57,7 +57,7 @@ public sealed class AuditMqttCodecAndSignatureTests
       await Assert.That(decodedBatch[1].EventCode).IsEqualTo("a.two");
       await Assert.That(decodedSingle.Id).IsEqualTo(first.Id);
 
-      var withBom = new byte[] { 0xEF, 0xBB, 0xBF }.Concat(AuditMqttWireCodec.SerializeRecord(first)).ToArray();
+      byte[] withBom = [0xEF, 0xBB, 0xBF, .. AuditMqttWireCodec.SerializeRecord(first)];
       var bomList = new List<AuditRecord>();
       var bomOk = AuditMqttWireCodec.TryDeserializePayload(withBom, bomList, out var bomFailed);
 

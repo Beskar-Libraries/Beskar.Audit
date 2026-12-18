@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Text;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using Beskar.Audit.Contracts.Enums;
@@ -17,7 +18,7 @@ namespace Beskar.Audit.Mqtt.Sinks;
 /// <summary>
 /// High-throughput <see cref="IAuditSink"/> publishing <see cref="AuditRecord"/> entries over any
 /// <see cref="IMqttClient"/> transport (TCP, WebSockets, QUIC, Memory, NamedPipes, UDS) with hierarchical
-/// topic routing, optional NDJSON batching, MQTT 5.0 metadata headers, and HMAC-SHA256 signing.
+/// topic routing, optional NDJSON batching, MQTT 5.0 metadata headers, and topic-bound HMAC-SHA256 signing.
 /// </summary>
 public sealed class MqttAuditSink : IAuditSink, IDisposable
 {
@@ -27,6 +28,7 @@ public sealed class MqttAuditSink : IAuditSink, IDisposable
    private readonly MqttAuditSinkOptions _options;
    private readonly byte[]? _hmacKey;
    private readonly byte[] _signatureHeaderUtf8;
+   private readonly Lock _keyLock = new();
 
    private long _totalMessagesPublished;
    private long _totalRecordsPublished;
@@ -89,7 +91,12 @@ public sealed class MqttAuditSink : IAuditSink, IDisposable
          return;
       }
 
-      if (records.Count == 1 || _options.BatchMode == AuditMqttBatchMode.PerRecord)
+      for (var i = 0; i < records.Count; i++)
+      {
+         ArgumentNullException.ThrowIfNull(records[i]);
+      }
+
+      if (_options.BatchMode == AuditMqttBatchMode.PerRecord)
       {
          for (var i = 0; i < records.Count; i++)
          {
@@ -108,14 +115,17 @@ public sealed class MqttAuditSink : IAuditSink, IDisposable
    /// <inheritdoc />
    public void Dispose()
    {
-      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      using (_keyLock.EnterScope())
       {
-         return;
-      }
+         if (Interlocked.Exchange(ref _disposed, 1) != 0)
+         {
+            return;
+         }
 
-      if (_hmacKey is not null)
-      {
-         CryptographicOperations.ZeroMemory(_hmacKey);
+         if (_hmacKey is not null)
+         {
+            CryptographicOperations.ZeroMemory(_hmacKey);
+         }
       }
    }
 
@@ -183,7 +193,7 @@ public sealed class MqttAuditSink : IAuditSink, IDisposable
          }
       }
 
-      AppendSignatureIfConfigured(options, payloadBytes);
+      AppendSignatureIfConfigured(options, topicUtf8.Span, payloadBytes);
 
       return options;
    }
@@ -191,9 +201,10 @@ public sealed class MqttAuditSink : IAuditSink, IDisposable
    private PublishOptions BuildBatchPublishOptions(int recordCount, byte[] payloadBytes)
    {
       var propertyCapacity = _options.IncludeMetadataUserProperties || _hmacKey is not null ? 256 : -1;
+      var batchTopicUtf8 = _options.TopicConvention.BatchTopicUtf8;
       var options = new PublishOptions(propertyCapacity)
       {
-         TopicUtf8Bytes = _options.TopicConvention.BatchTopicUtf8,
+         TopicUtf8Bytes = batchTopicUtf8,
          Payload = new ReadOnlySequence<byte>(payloadBytes),
          QualityOfService = _options.QualityOfService,
          Retain = _options.Retain,
@@ -212,12 +223,15 @@ public sealed class MqttAuditSink : IAuditSink, IDisposable
          }
       }
 
-      AppendSignatureIfConfigured(options, payloadBytes);
+      AppendSignatureIfConfigured(options, batchTopicUtf8.Span, payloadBytes);
 
       return options;
    }
 
-   private void AppendSignatureIfConfigured(PublishOptions options, ReadOnlySpan<byte> payloadBytes)
+   private void AppendSignatureIfConfigured(
+      PublishOptions options,
+      ReadOnlySpan<byte> topicUtf8,
+      ReadOnlySpan<byte> payloadBytes)
    {
       if (_hmacKey is null)
       {
@@ -228,7 +242,12 @@ public sealed class MqttAuditSink : IAuditSink, IDisposable
 
       try
       {
-         AuditMqttSignature.WriteSignatureUtf8(payloadBytes, _hmacKey, signatureUtf8);
+         using (_keyLock.EnterScope())
+         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            AuditMqttSignature.WriteSignatureUtf8(topicUtf8, payloadBytes, _hmacKey, signatureUtf8);
+         }
+
          options.UserProperties.Add(_signatureHeaderUtf8, signatureUtf8);
       }
       finally
@@ -250,20 +269,20 @@ public sealed class MqttAuditSink : IAuditSink, IDisposable
          {
             var topicLabel = Encoding.UTF8.GetString(publishOptions.TopicUtf8Bytes.Span);
             throw new InvalidOperationException(
-               $"MQTT audit publish failed on topic '{topicLabel}': {result.Error.Detail}");
+               string.Create(CultureInfo.InvariantCulture, $"MQTT audit publish failed on topic '{topicLabel}': {result.Error.Detail}"));
          }
 
          if (result.Success.ReasonCode >= PubAckReasonCode.UnspecifiedError)
          {
             var topicLabel = Encoding.UTF8.GetString(publishOptions.TopicUtf8Bytes.Span);
             throw new InvalidOperationException(
-               $"MQTT broker rejected audit publish on topic '{topicLabel}' with reason code {result.Success.ReasonCode}.");
+               string.Create(CultureInfo.InvariantCulture, $"MQTT broker rejected audit publish on topic '{topicLabel}' with reason code {result.Success.ReasonCode}."));
          }
 
          Interlocked.Increment(ref _totalMessagesPublished);
          Interlocked.Add(ref _totalRecordsPublished, recordCount);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
       {
          Interlocked.Increment(ref _totalPublishErrors);
 

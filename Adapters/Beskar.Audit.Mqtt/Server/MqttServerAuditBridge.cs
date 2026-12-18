@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using Beskar.Audit.Contracts.Interfaces;
@@ -15,7 +16,7 @@ namespace Beskar.Audit.Mqtt.Server;
 
 /// <summary>
 /// Broker-side ingestion bridge attached directly to <see cref="MqttServer.Events"/> (<c>OnPublishIntercept</c>).
-/// Intercepts matching audit topics with zero loopback client overhead, verifies optional HMAC-SHA256 signatures,
+/// Intercepts matching audit topics with zero loopback client overhead, verifies optional topic-bound HMAC-SHA256 signatures,
 /// and forwards decoded <see cref="AuditRecord"/> entries to a target <see cref="IAuditSink"/> or callback.
 /// </summary>
 public sealed class MqttServerAuditBridge : IDisposable
@@ -27,6 +28,7 @@ public sealed class MqttServerAuditBridge : IDisposable
    private readonly byte[]? _hmacKey;
    private readonly byte[] _signatureHeaderUtf8;
    private readonly IDisposable _interceptRegistration;
+   private readonly Lock _keyLock = new();
 
    private long _totalMessagesIntercepted;
    private long _totalRecordsIngested;
@@ -113,9 +115,12 @@ public sealed class MqttServerAuditBridge : IDisposable
 
       _interceptRegistration.Dispose();
 
-      if (_hmacKey is not null)
+      using (_keyLock.EnterScope())
       {
-         CryptographicOperations.ZeroMemory(_hmacKey);
+         if (_hmacKey is not null)
+         {
+            CryptographicOperations.ZeroMemory(_hmacKey);
+         }
       }
    }
 
@@ -150,7 +155,23 @@ public sealed class MqttServerAuditBridge : IDisposable
             return;
          }
 
-         if (!AuditMqttSignature.VerifySignature(message.Payload.Span, sig.Span, _hmacKey))
+         bool signatureValid;
+
+         using (_keyLock.EnterScope())
+         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+               return;
+            }
+
+            signatureValid = AuditMqttSignature.VerifySignature(
+               message.Topic.AsSpan(),
+               message.Payload.Span,
+               sig.Span,
+               _hmacKey);
+         }
+
+         if (!signatureValid)
          {
             Reject(
                context,
@@ -163,38 +184,33 @@ public sealed class MqttServerAuditBridge : IDisposable
       }
 
       var decoded = new List<AuditRecord>(4);
-      AuditMqttWireCodec.TryDeserializePayload(message.Payload.Span, decoded, out var failedLines);
+      var allValid = AuditMqttWireCodec.TryDeserializePayload(message.Payload.Span, decoded, out var failedLines);
 
       if (failedLines > 0)
       {
          Interlocked.Add(ref _totalDecodeErrors, failedLines);
       }
 
-      if (decoded.Count == 0)
+      if (!allValid || decoded.Count == 0)
       {
+         var detail = failedLines > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"Broker intercepted audit message with {failedLines} malformed JSON/NDJSON line(s).")
+            : "Broker intercepted audit message with malformed JSON/NDJSON payload.";
+
          Reject(
             context,
             clientId,
             MqttAuditRejectReason.MalformedPayload,
             PubAckReasonCode.PayloadFormatInvalid,
-            "Broker intercepted audit message with malformed JSON/NDJSON payload.");
+            detail);
          return;
       }
 
-      if (failedLines > 0)
+      try
       {
-         _options.OnRejectedMessage?.Invoke(new MqttAuditMessageRejectedEvent(
-            message.Topic,
-            clientId,
-            MqttAuditRejectReason.MalformedPayload,
-            $"Batch contained {failedLines} malformed NDJSON line(s)."));
-      }
+         var accepted = ApplyFilter(decoded);
 
-      var accepted = ApplyFilter(decoded);
-
-      if (accepted.Count > 0)
-      {
-         try
+         if (accepted.Count > 0)
          {
             if (_targetSink is not null)
             {
@@ -225,18 +241,18 @@ public sealed class MqttServerAuditBridge : IDisposable
 
             Interlocked.Add(ref _totalRecordsIngested, accepted.Count);
          }
-         catch (Exception ex) when (ex is not OperationCanceledException)
+      }
+      catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+      {
+         Interlocked.Increment(ref _totalSinkErrors);
+
+         if (_options.BlockOnSinkError)
          {
-            Interlocked.Increment(ref _totalSinkErrors);
-            _options.OnSinkError?.Invoke(ex);
-
-            if (_options.BlockOnSinkError)
-            {
-               context.Block((byte)PubAckReasonCode.UnspecifiedError);
-            }
-
-            return;
+            context.Block((byte)PubAckReasonCode.UnspecifiedError);
          }
+
+         InvokeCallbackSafely(_options.OnSinkError, ex);
+         return;
       }
 
       if (_options.ConsumeMatchedMessages)
@@ -292,11 +308,26 @@ public sealed class MqttServerAuditBridge : IDisposable
          context.Block((byte)reasonCode);
       }
 
-      _options.OnRejectedMessage?.Invoke(new MqttAuditMessageRejectedEvent(
-         context.PublishMessage.Topic,
-         clientId,
-         reason,
-         detail));
+      InvokeCallbackSafely(
+         _options.OnRejectedMessage,
+         new MqttAuditMessageRejectedEvent(context.PublishMessage.Topic, clientId, reason, detail));
+   }
+
+   private static void InvokeCallbackSafely<T>(Action<T>? callback, T argument)
+   {
+      if (callback is null)
+      {
+         return;
+      }
+
+      try
+      {
+         callback(argument);
+      }
+      catch
+      {
+         // User callback exceptions must not bypass broker interception/blocking decisions.
+      }
    }
 
    private static string? ResolveClientId(MqttPublishInterceptContext context)

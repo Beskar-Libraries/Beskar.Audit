@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using Beskar.Audit.Contracts.Interfaces;
@@ -14,7 +15,7 @@ namespace Beskar.Audit.Mqtt.Receivers;
 
 /// <summary>
 /// Subscribes an <see cref="IMqttClient"/> to audit topic filters (with automatic re-subscription on reconnect),
-/// verifies optional HMAC-SHA256 signatures, decodes single JSON and NDJSON batch payloads, and forwards
+/// verifies optional topic-bound HMAC-SHA256 signatures, decodes single JSON and NDJSON batch payloads, and forwards
 /// <see cref="AuditRecord"/> entries to a target <see cref="IAuditSink"/> or custom callback.
 /// </summary>
 public sealed class MqttAuditClientReceiver : IAsyncDisposable
@@ -26,6 +27,7 @@ public sealed class MqttAuditClientReceiver : IAsyncDisposable
    private readonly byte[]? _hmacKey;
    private readonly byte[] _signatureHeaderUtf8;
    private readonly Lock _stateLock = new();
+   private readonly Lock _keyLock = new();
    private readonly List<IAsyncDisposable> _subscriptions = [];
 
    private long _totalMessagesReceived;
@@ -33,6 +35,7 @@ public sealed class MqttAuditClientReceiver : IAsyncDisposable
    private long _totalRejectedMessages;
    private long _totalDecodeErrors;
    private long _totalSinkErrors;
+   private long _stateGeneration;
    private bool _started;
    private int _disposed;
 
@@ -114,14 +117,19 @@ public sealed class MqttAuditClientReceiver : IAsyncDisposable
    {
       ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
+      long startGeneration;
+
       using (_stateLock.EnterScope())
       {
+         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
          if (_started)
          {
             return;
          }
 
          _started = true;
+         startGeneration = ++_stateGeneration;
       }
 
       var filters = ResolveTopicFilters();
@@ -138,21 +146,35 @@ public sealed class MqttAuditClientReceiver : IAsyncDisposable
             acquired.Add(token);
          }
 
+         var shouldDisposeAcquired = false;
+
          using (_stateLock.EnterScope())
          {
-            _subscriptions.AddRange(acquired);
+            if (Volatile.Read(ref _disposed) != 0 || !_started || _stateGeneration != startGeneration)
+            {
+               shouldDisposeAcquired = true;
+            }
+            else
+            {
+               _subscriptions.AddRange(acquired);
+            }
+         }
+
+         if (shouldDisposeAcquired)
+         {
+            await DisposeTokensAsync(acquired).ConfigureAwait(false);
          }
       }
       catch
       {
-         for (var i = 0; i < acquired.Count; i++)
-         {
-            await acquired[i].DisposeAsync().ConfigureAwait(false);
-         }
+         await DisposeTokensAsync(acquired).ConfigureAwait(false);
 
          using (_stateLock.EnterScope())
          {
-            _started = false;
+            if (_stateGeneration == startGeneration)
+            {
+               _started = false;
+            }
          }
 
          throw;
@@ -174,12 +196,10 @@ public sealed class MqttAuditClientReceiver : IAsyncDisposable
          tokens = [.. _subscriptions];
          _subscriptions.Clear();
          _started = false;
+         _stateGeneration++;
       }
 
-      for (var i = 0; i < tokens.Length; i++)
-      {
-         await tokens[i].DisposeAsync().ConfigureAwait(false);
-      }
+      await DisposeTokensAsync(tokens).ConfigureAwait(false);
    }
 
    /// <inheritdoc />
@@ -192,9 +212,12 @@ public sealed class MqttAuditClientReceiver : IAsyncDisposable
 
       await StopAsync().ConfigureAwait(false);
 
-      if (_hmacKey is not null)
+      using (_keyLock.EnterScope())
       {
-         CryptographicOperations.ZeroMemory(_hmacKey);
+         if (_hmacKey is not null)
+         {
+            CryptographicOperations.ZeroMemory(_hmacKey);
+         }
       }
    }
 
@@ -210,6 +233,11 @@ public sealed class MqttAuditClientReceiver : IAsyncDisposable
 
    private async ValueTask HandleMessageAsync(MessageReceiveContext context, CancellationToken ct)
    {
+      if (Volatile.Read(ref _disposed) != 0)
+      {
+         return;
+      }
+
       Interlocked.Increment(ref _totalMessagesReceived);
 
       var message = context.Message;
@@ -226,7 +254,23 @@ public sealed class MqttAuditClientReceiver : IAsyncDisposable
             return;
          }
 
-         if (!AuditMqttSignature.VerifySignature(message.Payload.Span, signatureBytes.Span, _hmacKey))
+         bool signatureValid;
+
+         using (_keyLock.EnterScope())
+         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+               return;
+            }
+
+            signatureValid = AuditMqttSignature.VerifySignature(
+               message.Topic.AsSpan(),
+               message.Payload.Span,
+               signatureBytes.Span,
+               _hmacKey);
+         }
+
+         if (!signatureValid)
          {
             Reject(
                context,
@@ -238,41 +282,36 @@ public sealed class MqttAuditClientReceiver : IAsyncDisposable
       }
 
       var decoded = new List<AuditRecord>(4);
-      AuditMqttWireCodec.TryDeserializePayload(message.Payload.Span, decoded, out var failedLines);
+      var allValid = AuditMqttWireCodec.TryDeserializePayload(message.Payload.Span, decoded, out var failedLines);
 
       if (failedLines > 0)
       {
          Interlocked.Add(ref _totalDecodeErrors, failedLines);
       }
 
-      if (decoded.Count == 0)
+      if (!allValid || decoded.Count == 0)
       {
+         var detail = failedLines > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"Incoming MQTT audit payload contained {failedLines} malformed JSON/NDJSON line(s).")
+            : "Incoming MQTT audit payload did not contain any valid Beskar.Audit JSON records.";
+
          Reject(
             context,
             MqttAuditRejectReason.MalformedPayload,
             PubAckReasonCode.PayloadFormatInvalid,
-            "Incoming MQTT audit payload did not contain any valid Beskar.Audit JSON records.");
-         return;
-      }
-
-      if (failedLines > 0)
-      {
-         _options.OnRejectedMessage?.Invoke(new MqttAuditMessageRejectedEvent(
-            message.Topic,
-            context.ClientId,
-            MqttAuditRejectReason.MalformedPayload,
-            $"Batch contained {failedLines} malformed NDJSON line(s)."));
-      }
-
-      var accepted = ApplyFilter(decoded);
-
-      if (accepted.Count == 0)
-      {
+            detail);
          return;
       }
 
       try
       {
+         var accepted = ApplyFilter(decoded);
+
+         if (accepted.Count == 0)
+         {
+            return;
+         }
+
          if (_targetSink is not null)
          {
             if (accepted.Count == 1)
@@ -302,15 +341,16 @@ public sealed class MqttAuditClientReceiver : IAsyncDisposable
 
          Interlocked.Add(ref _totalRecordsIngested, accepted.Count);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
       {
          Interlocked.Increment(ref _totalSinkErrors);
-         _options.OnSinkError?.Invoke(ex);
 
          if (_options.FailAckOnError)
          {
             context.ReasonCode = PubAckReasonCode.UnspecifiedError;
          }
+
+         InvokeCallbackSafely(_options.OnSinkError, ex);
       }
    }
 
@@ -347,10 +387,33 @@ public sealed class MqttAuditClientReceiver : IAsyncDisposable
          context.ReasonCode = reasonCode;
       }
 
-      _options.OnRejectedMessage?.Invoke(new MqttAuditMessageRejectedEvent(
-         context.Message.Topic,
-         context.ClientId,
-         reason,
-         detail));
+      InvokeCallbackSafely(
+         _options.OnRejectedMessage,
+         new MqttAuditMessageRejectedEvent(context.Message.Topic, context.ClientId, reason, detail));
+   }
+
+   private static void InvokeCallbackSafely<T>(Action<T>? callback, T argument)
+   {
+      if (callback is null)
+      {
+         return;
+      }
+
+      try
+      {
+         callback(argument);
+      }
+      catch
+      {
+         // User callback exceptions must not override MQTT acknowledgement handling.
+      }
+   }
+
+   private static async ValueTask DisposeTokensAsync(IReadOnlyList<IAsyncDisposable> tokens)
+   {
+      for (var i = 0; i < tokens.Count; i++)
+      {
+         await tokens[i].DisposeAsync().ConfigureAwait(false);
+      }
    }
 }

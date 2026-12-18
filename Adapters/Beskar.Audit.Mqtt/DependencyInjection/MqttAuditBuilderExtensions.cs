@@ -25,11 +25,11 @@ public static class MqttAuditBuilderExtensions
 
          var options = CreateSinkOptions(configure);
 
-         builder.Services.AddSingleton(provider =>
+         builder.Services.AddSingleton<IAuditSink>(provider =>
             new MqttAuditSink(provider.GetRequiredService<IMqttClient>(), options));
 
-         builder.Services.AddSingleton<IAuditSink>(static provider =>
-            provider.GetRequiredService<MqttAuditSink>());
+         builder.Services.TryAddSingleton(static provider =>
+            provider.GetServices<IAuditSink>().OfType<MqttAuditSink>().Last());
 
          return builder;
       }
@@ -45,10 +45,11 @@ public static class MqttAuditBuilderExtensions
          ArgumentNullException.ThrowIfNull(client);
 
          var options = CreateSinkOptions(configure);
-         var sink = new MqttAuditSink(client, options);
 
-         builder.Services.AddSingleton(sink);
-         builder.Services.AddSingleton<IAuditSink>(sink);
+         builder.Services.AddSingleton<IAuditSink>(_ => new MqttAuditSink(client, options));
+
+         builder.Services.TryAddSingleton(static provider =>
+            provider.GetServices<IAuditSink>().OfType<MqttAuditSink>().Last());
 
          return builder;
       }
@@ -67,11 +68,11 @@ public static class MqttAuditBuilderExtensions
          var sinkOptions = CreateSinkOptions(configureSink);
          var receiverOptions = CreateReceiverOptions(configureReceiver, sinkOptions);
 
-         builder.Services.AddSingleton(provider => new MqttAuditLiveStream(
+         builder.Services.Replace(ServiceDescriptor.Singleton(provider => new MqttAuditLiveStream(
             provider.GetRequiredService<IMqttClient>(),
             sinkOptions,
             receiverOptions,
-            outboundBufferCapacity));
+            outboundBufferCapacity)));
 
          builder.Services.Replace(ServiceDescriptor.Singleton<IAuditLiveStream>(static provider =>
             provider.GetRequiredService<MqttAuditLiveStream>()));
@@ -94,10 +95,15 @@ public static class MqttAuditBuilderExtensions
 
          var sinkOptions = CreateSinkOptions(configureSink);
          var receiverOptions = CreateReceiverOptions(configureReceiver, sinkOptions);
-         var liveStream = new MqttAuditLiveStream(client, sinkOptions, receiverOptions, outboundBufferCapacity);
 
-         builder.Services.AddSingleton(liveStream);
-         builder.Services.Replace(ServiceDescriptor.Singleton<IAuditLiveStream>(liveStream));
+         builder.Services.Replace(ServiceDescriptor.Singleton(_ => new MqttAuditLiveStream(
+            client,
+            sinkOptions,
+            receiverOptions,
+            outboundBufferCapacity)));
+
+         builder.Services.Replace(ServiceDescriptor.Singleton<IAuditLiveStream>(static provider =>
+            provider.GetRequiredService<MqttAuditLiveStream>()));
 
          return builder;
       }
@@ -140,7 +146,7 @@ public static class MqttAuditBuilderExtensions
          var options = new MqttAuditReceiverOptions();
          configure?.Invoke(options);
 
-         builder.Services.AddSingleton(new MqttAuditClientReceiver(client, targetSink, options));
+         builder.Services.AddSingleton(_ => new MqttAuditClientReceiver(client, targetSink, options));
 
          return builder;
       }

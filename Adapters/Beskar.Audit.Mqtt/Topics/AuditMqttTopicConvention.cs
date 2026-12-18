@@ -129,7 +129,7 @@ public sealed class AuditMqttTopicConvention
          writer.Write(TopicPrefix.AsSpan());
          writer.Add('/');
          WriteSanitizedSegment(ref writer, scopeType.AsSpan(), DefaultScopeType.AsSpan());
-         writer.Write("/#".AsSpan());
+         writer.Write("/+/#".AsSpan());
 
          return writer.WrittenSpan.ToString();
       }
@@ -215,7 +215,28 @@ public sealed class AuditMqttTopicConvention
       for (var i = 0; i < trimmed.Length; i++)
       {
          var c = trimmed[i];
-         writer.Add(c is '/' or '+' or '#' or '\0' ? '_' : c);
+
+         switch (c)
+         {
+            case '%':
+               writer.Write("%25".AsSpan());
+               break;
+            case '/':
+               writer.Write("%2F".AsSpan());
+               break;
+            case '+':
+               writer.Write("%2B".AsSpan());
+               break;
+            case '#':
+               writer.Write("%23".AsSpan());
+               break;
+            case '\0':
+               writer.Write("%00".AsSpan());
+               break;
+            default:
+               writer.Add(c);
+               break;
+         }
       }
    }
 
