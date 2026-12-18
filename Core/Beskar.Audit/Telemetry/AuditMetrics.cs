@@ -12,7 +12,7 @@ public sealed class AuditMetrics : IDisposable
    public const string MeterName = AuditActivitySource.Name;
 
    /// <summary>Shared default metrics instance.</summary>
-   public static AuditMetrics Shared { get; } = new();
+   public static AuditMetrics Shared { get; } = new(isSharedInstance: true);
 
    private readonly Meter _meter;
    private readonly Counter<long> _recorded;
@@ -49,8 +49,13 @@ public sealed class AuditMetrics : IDisposable
 
    /// <summary>Creates a new metrics instance backed by a dedicated <see cref="Meter"/>.</summary>
    public AuditMetrics()
+      : this(isSharedInstance: false)
    {
-      _isSharedInstance = ReferenceEquals(this, Shared);
+   }
+
+   private AuditMetrics(bool isSharedInstance)
+   {
+      _isSharedInstance = isSharedInstance;
       _meter = new Meter(MeterName, AuditActivitySource.Version);
 
       _recorded = _meter.CreateCounter<long>("beskar.audit.recorded", "{events}", "Total audit events recorded");

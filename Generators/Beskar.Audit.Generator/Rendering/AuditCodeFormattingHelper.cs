@@ -283,6 +283,28 @@ internal static class AuditCodeFormattingHelper
       return false;
    }
 
+   public static bool HasParsableStringRecursive(SequenceArray<AuditPropertySpec> properties)
+   {
+      var items = properties.Array;
+
+      for (var i = 0; i < items.Length; i++)
+      {
+         var property = items[i];
+
+         if (property.IsIgnored)
+         {
+            continue;
+         }
+
+         if (HasParsableStringInType(property.TypeKind))
+         {
+            return true;
+         }
+      }
+
+      return false;
+   }
+
    public static string ToCamelCase(string name)
    {
       if (string.IsNullOrEmpty(name) || char.IsLower(name[0]))
@@ -467,5 +489,20 @@ internal static class AuditCodeFormattingHelper
       }
 
       return kind.ElementKind is not null && HasRedactionInType(kind.ElementKind);
+   }
+
+   private static bool HasParsableStringInType(AuditTypeKindSpec kind)
+   {
+      if (kind.Kind == AuditPropertyTypeKind.ParsableString)
+      {
+         return true;
+      }
+
+      if (kind.NestedProperties.Length > 0 && HasParsableStringRecursive(kind.NestedProperties))
+      {
+         return true;
+      }
+
+      return kind.ElementKind is not null && HasParsableStringInType(kind.ElementKind);
    }
 }

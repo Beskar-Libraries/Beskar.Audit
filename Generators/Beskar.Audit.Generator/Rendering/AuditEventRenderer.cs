@@ -299,5 +299,15 @@ internal sealed class AuditEventRenderer(SourceProductionContext context) : Code
       writer.CloseBody();
 
       writer.CloseBody();
+
+      if (AuditCodeFormattingHelper.HasParsableStringRecursive(Spec.Properties))
+      {
+         writer.WriteLine();
+         writer.WriteLine("private static bool __TryParse<T>(string? s, [global::System.Diagnostics.CodeAnalysis.MaybeNullWhen(false)] out T value)");
+         writer.UpIndent();
+         writer.WriteLine("where T : global::System.IParsable<T>");
+         writer.WriteLine("=> T.TryParse(s, global::System.Globalization.CultureInfo.InvariantCulture, out value);");
+         writer.DownIndent();
+      }
    }
 }

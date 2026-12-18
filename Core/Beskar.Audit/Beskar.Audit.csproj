@@ -18,6 +18,10 @@
       <PackageReference Include="Beskar.Memory" />
    </ItemGroup>
 
+   <ItemGroup>
+      <InternalsVisibleTo Include="Beskar.Audit.Tests" />
+   </ItemGroup>
+
    <PropertyGroup>
       <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);PackAnalyzer</TargetsForTfmSpecificContentInPackage>
    </PropertyGroup>

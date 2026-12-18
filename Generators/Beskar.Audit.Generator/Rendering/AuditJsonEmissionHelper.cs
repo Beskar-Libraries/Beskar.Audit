@@ -594,11 +594,10 @@ internal static class AuditJsonEmissionHelper
 
          case AuditPropertyTypeKind.ParsableString:
          {
-            var outType = kind.IsReferenceType ? kind.UnderlyingFqn + "?" : kind.UnderlyingFqn;
             var id = readCounter++;
 
             writer.WriteLineInterpolated(
-               $"if (reader.TokenType == global::System.Text.Json.JsonTokenType.String && {kind.UnderlyingFqn}.TryParse(reader.GetString(), global::System.Globalization.CultureInfo.InvariantCulture, out {outType} __v{id})) {targetVar} = __v{id}!;");
+               $"if (reader.TokenType == global::System.Text.Json.JsonTokenType.String && __TryParse<{kind.UnderlyingFqn}>(reader.GetString(), out var __v{id})) {targetVar} = __v{id};");
             break;
          }
 
