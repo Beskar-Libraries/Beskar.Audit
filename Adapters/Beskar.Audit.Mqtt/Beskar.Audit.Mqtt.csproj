@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <Title>Beskar.Audit.Mqtt</Title>
+      <Description>NativeAOT-compatible MQTT transport adapter for Beskar.Audit enabling publishing and ingesting audit records over Beskar.Mqtt clients and servers.</Description>
+      <IsPackable>true</IsPackable>
+      <IsAotCompatible>true</IsAotCompatible>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Audit.Contracts\Beskar.Audit.Contracts.csproj" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Beskar.Memory" />
+      <PackageReference Include="Beskar.Memory.Code.EnumGenerator" PrivateAssets="analyzers" />
+      <PackageReference Include="Beskar.Mqtt.Client" />
+      <PackageReference Include="Beskar.Mqtt.Server" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <InternalsVisibleTo Include="Beskar.Audit.Mqtt.Tests" />
+   </ItemGroup>
+
+</Project>

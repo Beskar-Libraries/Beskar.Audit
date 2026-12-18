@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <OutputType>Exe</OutputType>
+      <IsPackable>false</IsPackable>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Audit.Contracts\Beskar.Audit.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Audit\Beskar.Audit.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Audit.Sinks\Beskar.Audit.Sinks.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Audit.Mqtt\Beskar.Audit.Mqtt.csproj" />
+      <ProjectReference Include="..\..\Generators\Beskar.Audit.Generator\Beskar.Audit.Generator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+   </ItemGroup>
+
+</Project>
