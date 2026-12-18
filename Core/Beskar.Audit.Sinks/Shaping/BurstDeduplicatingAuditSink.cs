@@ -1,10 +1,13 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Beskar.Audit.Contracts.Interfaces;
 using Beskar.Audit.Contracts.Models;
 using Beskar.Audit.Contracts.Primitives;
+using Beskar.Memory.Owners;
 
 namespace Beskar.Audit.Sinks.Shaping;
 
@@ -23,6 +26,7 @@ public sealed class BurstDeduplicatingAuditSink(
    private readonly Lock _lock = new();
 
    private long _totalCoalesced;
+   private int _disposed;
 
    /// <summary>Total number of duplicate burst events suppressed and coalesced into summaries.</summary>
    public long TotalCoalesced => Volatile.Read(ref _totalCoalesced);
@@ -147,7 +151,14 @@ public sealed class BurstDeduplicatingAuditSink(
 
    /// <inheritdoc />
    public ValueTask DisposeAsync()
-      => FlushAsync(CancellationToken.None);
+   {
+      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      {
+         return ValueTask.CompletedTask;
+      }
+
+      return FlushAsync(CancellationToken.None);
+   }
 
    private void PruneExpiredLocked(DateTimeOffset now, ref List<AuditRecord>? toEmit)
    {
@@ -192,8 +203,15 @@ public sealed class BurstDeduplicatingAuditSink(
 
          if (!source.ExtraUtf8.IsEmpty)
          {
-            writer.WritePropertyName("originalExtra"u8);
-            writer.WriteRawValue(source.ExtraUtf8.Span, skipInputValidation: true);
+            if (IsValidSingleJsonValue(source.ExtraUtf8.Span))
+            {
+               writer.WritePropertyName("originalExtra"u8);
+               writer.WriteRawValue(source.ExtraUtf8.Span, skipInputValidation: false);
+            }
+            else
+            {
+               writer.WriteString("originalExtraRaw"u8, source.ExtraUtf8.Span);
+            }
          }
 
          writer.WriteEndObject();
@@ -228,11 +246,67 @@ public sealed class BurstDeduplicatingAuditSink(
       };
    }
 
+   private static bool IsValidSingleJsonValue(ReadOnlySpan<byte> utf8Json)
+   {
+      try
+      {
+         var reader = new Utf8JsonReader(utf8Json);
+         return reader.Read() && reader.TrySkip() && !reader.Read();
+      }
+      catch (JsonException)
+      {
+         return false;
+      }
+   }
+
    private static string BuildDefaultKey(AuditRecord record)
    {
-      Span<byte> payloadHash = stackalloc byte[32];
-      SHA256.HashData(record.PayloadUtf8.Span, payloadHash);
+      using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
-      return $"{record.EventCode}|{record.ScopeKey}|{record.ActorId}|{record.TargetId}|{Convert.ToHexStringLower(payloadHash[..8])}";
+      AppendKeyPart(sha, record.EventCode);
+      AppendKeyPart(sha, record.Category);
+
+      Span<byte> severityByte = [(byte)record.Severity];
+      sha.AppendData(severityByte);
+
+      AppendKeyPart(sha, record.ScopeKey.ScopeType);
+      AppendKeyPart(sha, record.ScopeKey.ScopeId);
+      AppendKeyPart(sha, record.ActorId);
+      AppendKeyPart(sha, record.TargetId);
+      AppendKeyPart(sha, record.SubjectId);
+      sha.AppendData(record.PayloadUtf8.Span);
+
+      Span<byte> digest = stackalloc byte[32];
+      sha.GetHashAndReset(digest);
+
+      return Convert.ToHexStringLower(digest[..16]);
+   }
+
+   private static void AppendKeyPart(IncrementalHash hash, string? value)
+   {
+      if (value is null)
+      {
+         hash.AppendData("\0"u8);
+         return;
+      }
+
+      var byteCount = Encoding.UTF8.GetByteCount(value);
+      Span<byte> lengthPrefix = stackalloc byte[4];
+
+      BinaryPrimitives.WriteInt32BigEndian(lengthPrefix, byteCount);
+      hash.AppendData(lengthPrefix);
+
+      if (byteCount == 0)
+      {
+         return;
+      }
+
+      Span<byte> stackBuffer = stackalloc byte[128];
+      using var owner = byteCount <= stackBuffer.Length
+         ? new SpanOwner<byte>(stackBuffer[..byteCount])
+         : new SpanOwner<byte>(byteCount, clearArray: false);
+
+      var written = Encoding.UTF8.GetBytes(value.AsSpan(), owner.Span);
+      hash.AppendData(owner.Span[..written]);
    }
 }

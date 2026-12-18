@@ -7,15 +7,34 @@ namespace Beskar.Audit.Sinks.Shaping;
 /// High-volume noise-control sink retaining 100% of important events while sampling low-severity chatter
 /// either probabilistically or deterministically by trace/correlation key.
 /// </summary>
-public sealed class SamplingAuditSink(
-   IAuditSink inner,
-   SamplingAuditSinkOptions? options = null) : IAuditFlushableSink
+public sealed class SamplingAuditSink : IAuditFlushableSink
 {
-   private readonly IAuditSink _inner = inner ?? throw new ArgumentNullException(nameof(inner));
-   private readonly SamplingAuditSinkOptions _options = options ?? new SamplingAuditSinkOptions();
+   private readonly IAuditSink _inner;
+   private readonly SamplingAuditSinkOptions _options;
 
    private long _kept;
    private long _sampledOut;
+
+   /// <summary>Creates a sampling audit sink wrapping <paramref name="inner"/>.</summary>
+   public SamplingAuditSink(
+      IAuditSink inner,
+      SamplingAuditSinkOptions? options = null)
+   {
+      _inner = inner ?? throw new ArgumentNullException(nameof(inner));
+      _options = options ?? new SamplingAuditSinkOptions();
+
+      ValidateSampleRate(_options.DefaultSampleRate, nameof(options));
+
+      foreach (var entry in _options.SeveritySampleRates)
+      {
+         ValidateSampleRate(entry.Value, nameof(options));
+      }
+
+      foreach (var entry in _options.EventCodeSampleRates)
+      {
+         ValidateSampleRate(entry.Value, nameof(options));
+      }
+   }
 
    /// <summary>Total number of audit records retained and forwarded.</summary>
    public long TotalKept => Volatile.Read(ref _kept);
@@ -54,7 +73,7 @@ public sealed class SamplingAuditSink(
 
       for (var i = 0; i < records.Count; i++)
       {
-         var record = records[i];
+         var record = records[i] ?? throw new ArgumentNullException(nameof(records));
 
          if (ShouldKeep(record))
          {
@@ -171,5 +190,13 @@ public sealed class SamplingAuditSink(
       hash ^= hash >> 16;
 
       return hash;
+   }
+
+   private static void ValidateSampleRate(double rate, string paramName)
+   {
+      if (!double.IsFinite(rate) || rate < 0.0 || rate > 1.0)
+      {
+         throw new ArgumentOutOfRangeException(paramName, rate, "Sample rate must be a finite number between 0.0 and 1.0.");
+      }
    }
 }

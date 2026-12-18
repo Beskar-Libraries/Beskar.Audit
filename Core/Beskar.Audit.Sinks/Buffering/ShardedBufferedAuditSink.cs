@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Threading.Channels;
 using Beskar.Audit.Contracts.Interfaces;
 using Beskar.Audit.Contracts.Models;
@@ -106,7 +107,13 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
 
       var shard = _shards[GetShardIndex(record.ScopeKey)];
       Interlocked.Increment(ref shard.EnqueuedCount);
-      return shard.Channel.Writer.WriteAsync(record, ct);
+
+      if (shard.Channel.Writer.TryWrite(record))
+      {
+         return ValueTask.CompletedTask;
+      }
+
+      return WriteShardSlowAsync(shard, record, ct);
    }
 
    /// <inheritdoc />
@@ -117,10 +124,22 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
 
       for (var i = 0; i < records.Count; i++)
       {
-         var record = records[i];
-         var shard = _shards[GetShardIndex(record.ScopeKey)];
-         Interlocked.Increment(ref shard.EnqueuedCount);
+         var record = records[i] ?? throw new ArgumentNullException(nameof(records));
+         await WriteAsync(record, ct).ConfigureAwait(false);
+      }
+   }
+
+   private static async ValueTask WriteShardSlowAsync(AuditShardState shard, AuditRecord record, CancellationToken ct)
+   {
+      try
+      {
          await shard.Channel.Writer.WriteAsync(record, ct).ConfigureAwait(false);
+      }
+      catch
+      {
+         Interlocked.Decrement(ref shard.EnqueuedCount);
+         SignalProgress(shard);
+         throw;
       }
    }
 
@@ -230,17 +249,17 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
          while (await reader.WaitToReadAsync(_shutdownCts.Token).ConfigureAwait(false))
          {
             batch.Clear();
-            var deadline = DateTime.UtcNow + _options.FlushInterval;
+            var batchStartTimestamp = Stopwatch.GetTimestamp();
 
             while (batch.Count < maxBatchSize)
             {
                if (reader.TryRead(out var item))
                {
-                  batch.Add(StampIfNeeded(shard, item));
+                  batch.Add(item);
                   continue;
                }
 
-               var remaining = deadline - DateTime.UtcNow;
+               var remaining = _options.FlushInterval - Stopwatch.GetElapsedTime(batchStartTimestamp);
 
                if (remaining <= TimeSpan.Zero || batch.Count == 0)
                {
@@ -286,7 +305,7 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
 
       while (reader.TryRead(out var remainingItem))
       {
-         batch.Add(StampIfNeeded(shard, remainingItem));
+         batch.Add(remainingItem);
 
          if (batch.Count >= maxBatchSize)
          {
@@ -303,39 +322,80 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
       SignalProgress(shard);
    }
 
-   private AuditRecord StampIfNeeded(AuditShardState shard, AuditRecord record)
+   private Dictionary<AuditScopeKey, AuditChainHead>? StampBatchStaged(
+      AuditShardState shard,
+      List<AuditRecord> batch)
    {
-      if (shard.ChainHeads is null || _hasher is null || !record.Hash.IsEmpty)
+      if (shard.ChainHeads is null || _hasher is null)
       {
-         return record;
+         return null;
       }
 
-      var scopeKey = record.ScopeKey;
-      AuditSequenceNumber nextSequence;
-      AuditHash previousHash;
+      Dictionary<AuditScopeKey, AuditChainHead>? stagedHeads = null;
 
-      if (shard.ChainHeads.TryGetValue(scopeKey, out var head))
+      for (var i = 0; i < batch.Count; i++)
       {
-         nextSequence = head.LastSequence.Next();
-         previousHash = head.LastHash;
-      }
-      else
-      {
-         nextSequence = AuditSequenceNumber.First;
-         previousHash = AuditHash.Genesis;
+         var record = batch[i];
+         var scopeKey = record.ScopeKey;
+
+         if (!record.Hash.IsEmpty)
+         {
+            if (record.ScopeSequence.Value > 0)
+            {
+               stagedHeads ??= [];
+               var hasHead = stagedHeads.TryGetValue(scopeKey, out var existingHead)
+                  || shard.ChainHeads.TryGetValue(scopeKey, out existingHead);
+
+               if (!hasHead || record.ScopeSequence > existingHead.LastSequence)
+               {
+                  stagedHeads[scopeKey] = new AuditChainHead(record.ScopeSequence, record.Hash);
+               }
+            }
+
+            continue;
+         }
+
+         stagedHeads ??= [];
+
+         AuditSequenceNumber nextSequence;
+         AuditHash previousHash;
+
+         if (stagedHeads.TryGetValue(scopeKey, out var head)
+            || shard.ChainHeads.TryGetValue(scopeKey, out head))
+         {
+            nextSequence = head.LastSequence.Next();
+            previousHash = head.LastHash;
+         }
+         else
+         {
+            nextSequence = AuditSequenceNumber.First;
+            previousHash = AuditHash.Genesis;
+         }
+
+         var hash = _hasher.ComputeRecordHash(record, nextSequence, previousHash);
+         stagedHeads[scopeKey] = new AuditChainHead(nextSequence, hash);
+         batch[i] = record.WithChainStamp(nextSequence, previousHash, hash);
       }
 
-      var hash = _hasher.ComputeRecordHash(record, nextSequence, previousHash);
-      shard.ChainHeads[scopeKey] = new AuditChainHead(nextSequence, hash);
-
-      return record.WithChainStamp(nextSequence, previousHash, hash);
+      return stagedHeads;
    }
 
    private async Task FlushShardBatchAsync(AuditShardState shard, List<AuditRecord> batch)
    {
+      var stagedHeads = StampBatchStaged(shard, batch);
+
       try
       {
          await shard.Sink.WriteBatchAsync(batch, CancellationToken.None).ConfigureAwait(false);
+
+         if (stagedHeads is not null && shard.ChainHeads is not null)
+         {
+            foreach (var entry in stagedHeads)
+            {
+               shard.ChainHeads[entry.Key] = entry.Value;
+            }
+         }
+
          _options.OnBatchFlushed?.Invoke(batch.Count);
       }
       catch (Exception ex)

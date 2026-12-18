@@ -140,15 +140,19 @@ public sealed class FileAndMemoryEdgeTests
       try
       {
          var clock = new DeterministicTimeProvider();
+         string segment;
 
-         await using var sink = new FileAuditSink(tempDir);
-         await sink.WriteAsync(TestRecordFactory.Create(clock.GetUtcNow(), eventCode: "valid.event"));
-         await sink.FlushAsync();
+         await using (var writerSink = new FileAuditSink(tempDir))
+         {
+            await writerSink.WriteAsync(TestRecordFactory.Create(clock.GetUtcNow(), eventCode: "valid.event"));
+            await writerSink.FlushAsync();
+            segment = writerSink.GetLogFiles()[0];
+         }
 
-         var segment = sink.GetLogFiles()[0];
          await File.AppendAllTextAsync(segment, "{\"code\":123}\n");
 
-         var count = await sink.CountAsync(new AuditQuery());
+         await using var readerSink = new FileAuditSink(tempDir);
+         var count = await readerSink.CountAsync(new AuditQuery());
 
          await Assert.That(count).IsEqualTo(1);
       }
@@ -169,30 +173,34 @@ public sealed class FileAndMemoryEdgeTests
       try
       {
          var clock = new DeterministicTimeProvider();
+         string segment;
 
-         await using var sink = new FileAuditSink(tempDir);
-         var recorder = new AuditRecorder(
-            sink,
-            new AuditRecorderOptions
-            {
-               TimeProvider = clock,
-               HashChainMode = AuditHashChainMode.InRecorder
-            });
+         await using (var writerSink = new FileAuditSink(tempDir))
+         {
+            var recorder = new AuditRecorder(
+               writerSink,
+               new AuditRecorderOptions
+               {
+                  TimeProvider = clock,
+                  HashChainMode = AuditHashChainMode.InRecorder
+               });
 
-         await recorder.RecordRawAsync(
-            "guild.member.banned",
-            "guild",
-            "g-1",
-            actorId: "u-mod",
-            fields: static (ref AuditExtraFieldsWriter w) => w.Add("reason", "spam"));
+            await recorder.RecordRawAsync(
+               "guild.member.banned",
+               "guild",
+               "g-1",
+               actorId: "u-mod",
+               fields: static (ref AuditExtraFieldsWriter w) => w.Add("reason", "spam"));
 
-         await sink.FlushAsync();
+            await writerSink.FlushAsync();
+            segment = writerSink.GetLogFiles()[0];
+         }
 
-         var segment = sink.GetLogFiles()[0];
          var original = await File.ReadAllTextAsync(segment);
          await File.WriteAllTextAsync(segment, original.Replace("spam", "none", StringComparison.Ordinal));
 
-         var verification = await sink.VerifyChainAsync(new AuditScopeKey("guild", "g-1"));
+         await using var verifierSink = new FileAuditSink(tempDir);
+         var verification = await verifierSink.VerifyChainAsync(new AuditScopeKey("guild", "g-1"));
 
          await Assert.That(verification.IsValid).IsFalse();
          await Assert.That(verification.FailureReason).IsEqualTo(AuditChainFailureReason.HashMismatch);

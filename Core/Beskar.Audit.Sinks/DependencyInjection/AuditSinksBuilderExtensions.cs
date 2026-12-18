@@ -1,5 +1,6 @@
 using Beskar.Audit.Contracts.Interfaces;
 using Beskar.Audit.Contracts.Models;
+using Beskar.Audit.Contracts.Primitives;
 using Beskar.Audit.Sinks.Buffering;
 using Beskar.Audit.Sinks.Files;
 using Beskar.Audit.Sinks.Memory;
@@ -35,16 +36,26 @@ public static class AuditSinksBuilderExtensions
       {
          ArgumentNullException.ThrowIfNull(builder);
 
-         builder.Services.AddSingleton(provider =>
-            new InMemoryAuditSink(maxRecords, provider.GetService<IAuditHasher>()));
+         var hasExisting = builder.Services.Any(static d => d.ServiceType == typeof(InMemoryAuditSink));
 
-         builder.Services.AddSingleton<IAuditSink>(static provider => provider.GetRequiredService<InMemoryAuditSink>());
-
-         if (registerAsReader)
+         if (!hasExisting)
          {
-            builder.Services.TryAddSingleton<IAuditReader>(static provider => provider.GetRequiredService<InMemoryAuditSink>());
-            builder.Services.TryAddSingleton<IAuditPurgeable>(static provider => provider.GetRequiredService<InMemoryAuditSink>());
-            builder.Services.TryAddSingleton<IAuditCheckpointStore>(static provider => provider.GetRequiredService<InMemoryAuditSink>());
+            builder.Services.AddSingleton(provider =>
+               new InMemoryAuditSink(maxRecords, provider.GetService<IAuditHasher>()));
+
+            builder.Services.AddSingleton<IAuditSink>(static provider => provider.GetRequiredService<InMemoryAuditSink>());
+
+            if (registerAsReader)
+            {
+               builder.Services.TryAddSingleton<IAuditReader>(static provider => provider.GetRequiredService<InMemoryAuditSink>());
+               builder.Services.TryAddSingleton<IAuditPurgeable>(static provider => provider.GetRequiredService<InMemoryAuditSink>());
+               builder.Services.TryAddSingleton<IAuditCheckpointStore>(static provider => provider.GetRequiredService<InMemoryAuditSink>());
+            }
+         }
+         else
+         {
+            builder.Services.AddSingleton<IAuditSink>(provider =>
+               new InMemoryAuditSink(maxRecords, provider.GetService<IAuditHasher>()));
          }
 
          return builder;
@@ -63,16 +74,26 @@ public static class AuditSinksBuilderExtensions
          var options = new FileAuditSinkOptions { DirectoryPath = string.Empty };
          configure(options);
 
-         builder.Services.AddSingleton(provider =>
-            new FileAuditSink(options, provider.GetService<IAuditHasher>()));
+         var hasExisting = builder.Services.Any(static d => d.ServiceType == typeof(FileAuditSink));
 
-         builder.Services.AddSingleton<IAuditSink>(static provider => provider.GetRequiredService<FileAuditSink>());
-         builder.Services.AddSingleton<IAuditFlushableSink>(static provider => provider.GetRequiredService<FileAuditSink>());
-
-         if (registerAsReader)
+         if (!hasExisting)
          {
-            builder.Services.TryAddSingleton<IAuditReader>(static provider => provider.GetRequiredService<FileAuditSink>());
-            builder.Services.TryAddSingleton<IAuditPurgeable>(static provider => provider.GetRequiredService<FileAuditSink>());
+            builder.Services.AddSingleton(provider =>
+               new FileAuditSink(options, provider.GetService<IAuditHasher>()));
+
+            builder.Services.AddSingleton<IAuditSink>(static provider => provider.GetRequiredService<FileAuditSink>());
+            builder.Services.AddSingleton<IAuditFlushableSink>(static provider => provider.GetRequiredService<FileAuditSink>());
+
+            if (registerAsReader)
+            {
+               builder.Services.TryAddSingleton<IAuditReader>(static provider => provider.GetRequiredService<FileAuditSink>());
+               builder.Services.TryAddSingleton<IAuditPurgeable>(static provider => provider.GetRequiredService<FileAuditSink>());
+            }
+         }
+         else
+         {
+            builder.Services.AddSingleton<IAuditSink>(provider =>
+               new FileAuditSink(options, provider.GetService<IAuditHasher>()));
          }
 
          return builder;
@@ -154,7 +175,7 @@ public static class AuditSinksBuilderExtensions
          configure?.Invoke(options);
 
          builder.Services.AddSingleton<IAuditSink>(provider =>
-            new ShardedBufferedAuditSink(inner, options, provider.GetService<IAuditHasher>()));
+            new ShardedBufferedAuditSink(inner, options, provider.GetService<IAuditHasher>() ?? DefaultAuditHasher.Instance));
 
          return builder;
       }

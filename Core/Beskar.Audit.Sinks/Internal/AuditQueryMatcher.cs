@@ -1,3 +1,4 @@
+using System.Globalization;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Models;
 
@@ -45,7 +46,7 @@ internal static class AuditQueryMatcher
 
       if (query.OperationId.HasValue
          && record.OperationId != query.OperationId.Value
-         && !string.Equals(record.CorrelationId, query.OperationId.Value.Value.ToString("N"), StringComparison.Ordinal))
+         && !string.Equals(record.CorrelationId, query.OperationId.Value.Value.ToString("N", CultureInfo.InvariantCulture), StringComparison.Ordinal))
       {
          return false;
       }

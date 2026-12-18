@@ -20,7 +20,8 @@ public sealed class InMemoryAuditSink(
    private readonly List<AuditRecord> _records = [];
    private readonly Dictionary<AuditScopeKey, List<AuditCheckpoint>> _checkpoints = [];
    private readonly int _maxRecords = Math.Max(0, maxRecords);
-   private readonly IAuditHasher? _hasher = hasher;
+
+   private readonly IAuditHasher _hasher = hasher ?? DefaultAuditHasher.Instance;
 
    /// <summary>Gets the current number of stored audit records.</summary>
    public int Count
@@ -56,6 +57,11 @@ public sealed class InMemoryAuditSink(
       if (records.Count == 0)
       {
          return ValueTask.CompletedTask;
+      }
+
+      for (var i = 0; i < records.Count; i++)
+      {
+         ArgumentNullException.ThrowIfNull(records[i]);
       }
 
       using (_lock.EnterScope())
@@ -116,7 +122,7 @@ public sealed class InMemoryAuditSink(
 
       var limit = query.Limit <= 0 ? int.MaxValue : query.Limit;
       var start = query.Cursor.HasValue ? 0 : Math.Max(0, query.Offset);
-      var end = start >= matched.Count ? start : Math.Min(matched.Count, start + limit);
+      var end = start >= matched.Count ? start : start + Math.Min(matched.Count - start, limit);
 
       for (var i = start; i < end; i++)
       {

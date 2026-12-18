@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Threading.Channels;
 using Beskar.Audit.Contracts.Interfaces;
 using Beskar.Audit.Contracts.Models;
@@ -64,7 +65,13 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
       ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
       Interlocked.Increment(ref _enqueuedCount);
-      return _channel.Writer.WriteAsync(record, ct);
+
+      if (_channel.Writer.TryWrite(record))
+      {
+         return ValueTask.CompletedTask;
+      }
+
+      return WriteSlowAsync(record, ct);
    }
 
    /// <inheritdoc />
@@ -75,8 +82,22 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
 
       for (var i = 0; i < records.Count; i++)
       {
-         Interlocked.Increment(ref _enqueuedCount);
-         await _channel.Writer.WriteAsync(records[i], ct).ConfigureAwait(false);
+         var record = records[i] ?? throw new ArgumentNullException(nameof(records));
+         await WriteAsync(record, ct).ConfigureAwait(false);
+      }
+   }
+
+   private async ValueTask WriteSlowAsync(AuditRecord record, CancellationToken ct)
+   {
+      try
+      {
+         await _channel.Writer.WriteAsync(record, ct).ConfigureAwait(false);
+      }
+      catch
+      {
+         Interlocked.Decrement(ref _enqueuedCount);
+         SignalProgress();
+         throw;
       }
    }
 
@@ -136,10 +157,15 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
       try
       {
          await _workerTask.ConfigureAwait(false);
+
+         if (_inner is IAuditFlushableSink flushable)
+         {
+            await flushable.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+         }
       }
       finally
       {
-         await _shutdownCts.CancelAsync();
+         await _shutdownCts.CancelAsync().ConfigureAwait(false);
          _shutdownCts.Dispose();
 
          using (_flushGate.EnterScope())
@@ -160,7 +186,7 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
          while (await reader.WaitToReadAsync(_shutdownCts.Token).ConfigureAwait(false))
          {
             batch.Clear();
-            var deadline = DateTime.UtcNow + _options.FlushInterval;
+            var batchStartTimestamp = Stopwatch.GetTimestamp();
 
             while (batch.Count < maxBatchSize)
             {
@@ -170,7 +196,7 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
                   continue;
                }
 
-               var remaining = deadline - DateTime.UtcNow;
+               var remaining = _options.FlushInterval - Stopwatch.GetElapsedTime(batchStartTimestamp);
 
                if (remaining <= TimeSpan.Zero || batch.Count == 0)
                {

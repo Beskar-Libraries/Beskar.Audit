@@ -140,13 +140,14 @@ public sealed class ResilienceAndWebhookTests
       await Assert.That(firstReq.Headers["X-Beskar-Timestamp"]).IsEqualTo(clock.GetUtcNow().ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture));
 
       var sigHeader = firstReq.Headers["X-Beskar-Signature"];
-      await Assert.That(WebhookAuditSink.VerifySignature(firstReq.Body, sigHeader, Secret)).IsTrue();
-      await Assert.That(WebhookAuditSink.VerifySignature(firstReq.Body, sigHeader, "wrong-secret")).IsFalse();
-      await Assert.That(WebhookAuditSink.VerifySignature(firstReq.Body, "bad-prefix", Secret)).IsFalse();
-      await Assert.That(WebhookAuditSink.VerifySignature(firstReq.Body, "sha256=1234", Secret)).IsFalse();
-      await Assert.That(WebhookAuditSink.VerifySignature(firstReq.Body, "sha256=" + new string('z', 64), Secret)).IsFalse();
-      await Assert.That(WebhookAuditSink.VerifySignature(firstReq.Body, null, Secret)).IsFalse();
-      await Assert.That(WebhookAuditSink.VerifySignature(Encoding.UTF8.GetBytes("tampered"), sigHeader, Secret)).IsFalse();
+      var tsHeader = firstReq.Headers["X-Beskar-Timestamp"];
+      await Assert.That(WebhookAuditSink.VerifySignature(firstReq.Body, tsHeader, sigHeader, Secret, TimeSpan.FromMinutes(5), clock)).IsTrue();
+      await Assert.That(WebhookAuditSink.VerifySignature(firstReq.Body, tsHeader, sigHeader, "wrong-secret")).IsFalse();
+      await Assert.That(WebhookAuditSink.VerifySignature(firstReq.Body, tsHeader, "bad-prefix", Secret)).IsFalse();
+      await Assert.That(WebhookAuditSink.VerifySignature(firstReq.Body, tsHeader, "sha256=1234", Secret)).IsFalse();
+      await Assert.That(WebhookAuditSink.VerifySignature(firstReq.Body, tsHeader, "sha256=" + new string('z', 64), Secret)).IsFalse();
+      await Assert.That(WebhookAuditSink.VerifySignature(firstReq.Body, tsHeader, null, Secret)).IsFalse();
+      await Assert.That(WebhookAuditSink.VerifySignature(Encoding.UTF8.GetBytes("tampered"), tsHeader, sigHeader, Secret)).IsFalse();
 
       handler.StatusCode = HttpStatusCode.ServiceUnavailable;
       await Assert.That(async () => await sink.WriteAsync(r1)).Throws<HttpRequestException>();

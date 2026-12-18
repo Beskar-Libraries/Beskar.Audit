@@ -48,7 +48,7 @@ public sealed class CompositeAuditSink : IAuditFlushableSink
          {
             await sink.WriteAsync(record, ct).ConfigureAwait(false);
          }
-         catch (Exception ex) when (ex is not OperationCanceledException && _failurePolicy != AuditFailurePolicy.Throw)
+         catch (Exception ex) when ((ex is not OperationCanceledException || !ct.IsCancellationRequested) && _failurePolicy != AuditFailurePolicy.Throw)
          {
             _onError?.Invoke(ex, sink);
 
@@ -78,7 +78,7 @@ public sealed class CompositeAuditSink : IAuditFlushableSink
          {
             await sink.WriteBatchAsync(records, ct).ConfigureAwait(false);
          }
-         catch (Exception ex) when (ex is not OperationCanceledException && _failurePolicy != AuditFailurePolicy.Throw)
+         catch (Exception ex) when ((ex is not OperationCanceledException || !ct.IsCancellationRequested) && _failurePolicy != AuditFailurePolicy.Throw)
          {
             _onError?.Invoke(ex, sink);
 
@@ -113,6 +113,7 @@ public sealed class CompositeAuditSink : IAuditFlushableSink
 
       foreach (var sink in sinks)
       {
+         ArgumentNullException.ThrowIfNull(sink);
          list.Add(sink);
       }
 

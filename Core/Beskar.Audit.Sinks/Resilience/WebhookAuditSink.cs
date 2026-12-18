@@ -24,6 +24,7 @@ public sealed class WebhookAuditSink : IAuditSink, IDisposable
    private readonly bool _ownsHttpClient;
    private readonly WebhookAuditSinkOptions _options;
    private readonly byte[]? _hmacKey;
+   private readonly Lock _keyLock = new();
    private int _disposed;
 
    /// <summary>Creates a webhook audit sink configured with <paramref name="options"/>.</summary>
@@ -31,12 +32,14 @@ public sealed class WebhookAuditSink : IAuditSink, IDisposable
    {
       _options = options ?? throw new ArgumentNullException(nameof(options));
 
-      if (_options.Endpoint is null)
+      if (_options.Endpoint is null
+         || !_options.Endpoint.IsAbsoluteUri
+         || (_options.Endpoint.Scheme != Uri.UriSchemeHttp && _options.Endpoint.Scheme != Uri.UriSchemeHttps))
       {
-         throw new ArgumentException("Endpoint must be specified.", nameof(options));
+         throw new ArgumentException("Endpoint must be an absolute HTTP or HTTPS URI.", nameof(options));
       }
 
-      _httpClient = httpClient ?? new HttpClient();
+      _httpClient = httpClient ?? new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }, disposeHandler: true);
       _ownsHttpClient = httpClient is null;
 
       if (!string.IsNullOrEmpty(_options.HmacSecret))
@@ -98,10 +101,127 @@ public sealed class WebhookAuditSink : IAuditSink, IDisposable
 
    /// <summary>
    /// Verifies an incoming webhook <c>X-Beskar-Signature</c> header against <paramref name="payload"/>
-   /// using constant-time comparison.
+   /// using constant-time comparison (for webhooks sent without a timestamp header).
    /// </summary>
    public static bool VerifySignature(
       ReadOnlySpan<byte> payload,
+      string? signatureHeader,
+      string hmacSecret)
+      => VerifySignatureCore(payload, timestampHeader: null, signatureHeader, hmacSecret);
+
+   /// <summary>
+   /// Verifies an incoming webhook <c>X-Beskar-Signature</c> and <c>X-Beskar-Timestamp</c> pair against
+   /// <paramref name="payload"/> using constant-time comparison and optional replay-window enforcement.
+   /// </summary>
+   public static bool VerifySignature(
+      ReadOnlySpan<byte> payload,
+      string? timestampHeader,
+      string? signatureHeader,
+      string hmacSecret,
+      TimeSpan? maxAge = null,
+      TimeProvider? timeProvider = null)
+   {
+      if (string.IsNullOrEmpty(timestampHeader)
+         || timestampHeader.Length > 20
+         || !long.TryParse(timestampHeader, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var unixSeconds))
+      {
+         return false;
+      }
+
+      if (maxAge.HasValue)
+      {
+         var nowSeconds = (timeProvider ?? TimeProvider.System).GetUtcNow().ToUnixTimeSeconds();
+         var skewSeconds = Math.Abs(nowSeconds - unixSeconds);
+
+         if (skewSeconds > maxAge.Value.TotalSeconds)
+         {
+            return false;
+         }
+      }
+
+      return VerifySignatureCore(payload, timestampHeader, signatureHeader, hmacSecret);
+   }
+
+   /// <inheritdoc />
+   public void Dispose()
+   {
+      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      {
+         return;
+      }
+
+      using (_keyLock.EnterScope())
+      {
+         if (_hmacKey is not null)
+         {
+            CryptographicOperations.ZeroMemory(_hmacKey);
+         }
+      }
+
+      if (_ownsHttpClient)
+      {
+         _httpClient.Dispose();
+      }
+   }
+
+   private async ValueTask SendPayloadAsync(byte[] body, string mediaType, CancellationToken ct)
+   {
+      using var request = new HttpRequestMessage(HttpMethod.Post, _options.Endpoint);
+      request.Content = new ByteArrayContent(body);
+
+      request.Content.Headers.ContentType = new MediaTypeHeaderValue(mediaType);
+
+      foreach (var header in _options.Headers)
+      {
+         request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+      }
+
+      string? timestampText = null;
+
+      if (!string.IsNullOrEmpty(_options.TimestampHeaderName))
+      {
+         var unixSeconds = _options.TimeProvider.GetUtcNow().ToUnixTimeSeconds();
+         timestampText = unixSeconds.ToString(CultureInfo.InvariantCulture);
+         request.Headers.TryAddWithoutValidation(_options.TimestampHeaderName, timestampText);
+      }
+
+      if (_hmacKey is not null)
+      {
+         var signatureHeader = ComputeSignatureHeader(body, timestampText);
+         request.Headers.TryAddWithoutValidation(_options.SignatureHeaderName, signatureHeader);
+      }
+
+      using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+      response.EnsureSuccessStatusCode();
+   }
+
+   private string ComputeSignatureHeader(ReadOnlySpan<byte> body, string? timestampText)
+   {
+      Span<byte> mac = stackalloc byte[TagSizeBytes];
+
+      using (_keyLock.EnterScope())
+      {
+         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+         ComputeHmac(_hmacKey!, body, timestampText, mac);
+      }
+
+      try
+      {
+         Span<char> headerChars = stackalloc char[SignaturePrefix.Length + (TagSizeBytes * 2)];
+         SignaturePrefix.AsSpan().CopyTo(headerChars);
+         Convert.TryToHexStringLower(mac, headerChars[SignaturePrefix.Length..], out _);
+
+         return new string(headerChars);
+      }
+      finally
+      {
+         CryptographicOperations.ZeroMemory(mac);
+      }
+   }
+
+   private static bool VerifySignatureCore(
+      ReadOnlySpan<byte> payload,
+      string? timestampHeader,
       string? signatureHeader,
       string hmacSecret)
    {
@@ -144,7 +264,7 @@ public sealed class WebhookAuditSink : IAuditSink, IDisposable
       try
       {
          var written = Encoding.UTF8.GetBytes(hmacSecret.AsSpan(), keySpan);
-         HMACSHA256.HashData(keySpan[..written], payload, expectedMac);
+         ComputeHmac(keySpan[..written], payload, timestampHeader, expectedMac);
 
          return CryptographicOperations.FixedTimeEquals(expectedMac, providedMac);
       }
@@ -155,56 +275,31 @@ public sealed class WebhookAuditSink : IAuditSink, IDisposable
       }
    }
 
-   /// <inheritdoc />
-   public void Dispose()
+   private static void ComputeHmac(
+      ReadOnlySpan<byte> key,
+      ReadOnlySpan<byte> payload,
+      string? timestampText,
+      Span<byte> destination)
    {
-      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      if (string.IsNullOrEmpty(timestampText))
       {
+         HMACSHA256.HashData(key, payload, destination);
          return;
       }
 
-      if (_hmacKey is not null)
-      {
-         CryptographicOperations.ZeroMemory(_hmacKey);
-      }
+      using var hmac = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, key);
+      var timestampByteCount = Encoding.UTF8.GetByteCount(timestampText);
+      Span<byte> timestampStack = stackalloc byte[32];
 
-      if (_ownsHttpClient)
-      {
-         _httpClient.Dispose();
-      }
-   }
+      using var timestampOwner = timestampByteCount <= timestampStack.Length
+         ? new SpanOwner<byte>(timestampStack[..timestampByteCount])
+         : new SpanOwner<byte>(timestampByteCount, clearArray: false);
 
-   private async ValueTask SendPayloadAsync(byte[] body, string mediaType, CancellationToken ct)
-   {
-      using var request = new HttpRequestMessage(HttpMethod.Post, _options.Endpoint);
-      request.Content = new ByteArrayContent(body);
+      var written = Encoding.UTF8.GetBytes(timestampText.AsSpan(), timestampOwner.Span);
 
-      request.Content.Headers.ContentType = new MediaTypeHeaderValue(mediaType);
-
-      foreach (var header in _options.Headers)
-      {
-         request.Headers.TryAddWithoutValidation(header.Key, header.Value);
-      }
-
-      if (!string.IsNullOrEmpty(_options.TimestampHeaderName))
-      {
-         var unixSeconds = _options.TimeProvider.GetUtcNow().ToUnixTimeSeconds();
-         request.Headers.TryAddWithoutValidation(_options.TimestampHeaderName, unixSeconds.ToString(CultureInfo.InvariantCulture));
-      }
-
-      if (_hmacKey is not null)
-      {
-         Span<byte> mac = stackalloc byte[TagSizeBytes];
-         HMACSHA256.HashData(_hmacKey, body, mac);
-
-         Span<char> headerChars = stackalloc char[SignaturePrefix.Length + (TagSizeBytes * 2)];
-         SignaturePrefix.AsSpan().CopyTo(headerChars);
-         Convert.TryToHexStringLower(mac, headerChars[SignaturePrefix.Length..], out _);
-
-         request.Headers.TryAddWithoutValidation(_options.SignatureHeaderName, new string(headerChars));
-      }
-
-      using var response = await _httpClient.SendAsync(request, ct).ConfigureAwait(false);
-      response.EnsureSuccessStatusCode();
+      hmac.AppendData(timestampOwner.Span[..written]);
+      hmac.AppendData("."u8);
+      hmac.AppendData(payload);
+      hmac.GetHashAndReset(destination);
    }
 }

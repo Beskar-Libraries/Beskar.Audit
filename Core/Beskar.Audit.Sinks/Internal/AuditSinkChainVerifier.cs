@@ -1,3 +1,4 @@
+using System.Globalization;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Interfaces;
 using Beskar.Audit.Contracts.Models;
@@ -13,6 +14,8 @@ internal static class AuditSinkChainVerifier
       IAuditHasher? hasher,
       CancellationToken ct = default)
    {
+      var effectiveHasher = hasher ?? DefaultAuditHasher.Instance;
+
       var query = new AuditQuery
       {
          ScopeType = scope.ScopeType,
@@ -25,7 +28,10 @@ internal static class AuditSinkChainVerifier
 
       await foreach (var record in reader.QueryAsync(query, ct).ConfigureAwait(false))
       {
-         records.Add(record);
+         if (record.ScopeKey.Equals(scope))
+         {
+            records.Add(record);
+         }
       }
 
       records.Sort(CompareChainOrder);
@@ -39,6 +45,7 @@ internal static class AuditSinkChainVerifier
       for (var i = 0; i < records.Count; i++)
       {
          var record = records[i];
+
          if (record.Hash.IsEmpty)
          {
             return AuditChainVerificationResult.Failed(
@@ -47,10 +54,10 @@ internal static class AuditSinkChainVerifier
                lastHash,
                record.Id,
                AuditChainFailureReason.MissingHash,
-               $"Record {record.Id} is missing its computed hash.");
+               string.Create(CultureInfo.InvariantCulture, $"Record {record.Id} is missing its computed hash."));
          }
 
-         if (!record.ScopeSequence.IsGenesis && record.ScopeSequence != expectedSequence)
+         if (record.ScopeSequence != expectedSequence)
          {
             return AuditChainVerificationResult.Failed(
                verifiedCount,
@@ -58,13 +65,12 @@ internal static class AuditSinkChainVerifier
                lastHash,
                record.Id,
                AuditChainFailureReason.SequenceGap,
-               $"Expected sequence {expectedSequence.Value}, found {record.ScopeSequence.Value}.");
+               string.Create(
+                  CultureInfo.InvariantCulture,
+                  $"Expected sequence {expectedSequence.Value}, found {record.ScopeSequence.Value}."));
          }
 
-         var effectiveSequence = record.ScopeSequence.IsGenesis ? expectedSequence : record.ScopeSequence;
-         var actualPrevious = record.PreviousHash.IsEmpty ? AuditHash.Genesis : record.PreviousHash;
-
-         if (!actualPrevious.Equals(expectedPrevious))
+         if (record.PreviousHash.IsEmpty || !record.PreviousHash.Equals(expectedPrevious))
          {
             return AuditChainVerificationResult.Failed(
                verifiedCount,
@@ -72,30 +78,31 @@ internal static class AuditSinkChainVerifier
                lastHash,
                record.Id,
                AuditChainFailureReason.PreviousHashMismatch,
-               $"PreviousHash mismatch at sequence {effectiveSequence.Value}.");
+               string.Create(
+                  CultureInfo.InvariantCulture,
+                  $"PreviousHash mismatch at sequence {record.ScopeSequence.Value}."));
          }
 
-         if (hasher is not null)
-         {
-            var recomputed = hasher.ComputeRecordHash(record, effectiveSequence, actualPrevious);
+         var recomputed = effectiveHasher.ComputeRecordHash(record, record.ScopeSequence, record.PreviousHash);
 
-            if (!recomputed.Equals(record.Hash))
-            {
-               return AuditChainVerificationResult.Failed(
-                  verifiedCount,
-                  lastSequence,
-                  lastHash,
-                  record.Id,
-                  AuditChainFailureReason.HashMismatch,
-                  $"Tampering detected at sequence {effectiveSequence.Value}: digest mismatch.");
-            }
+         if (!recomputed.Equals(record.Hash))
+         {
+            return AuditChainVerificationResult.Failed(
+               verifiedCount,
+               lastSequence,
+               lastHash,
+               record.Id,
+               AuditChainFailureReason.HashMismatch,
+               string.Create(
+                  CultureInfo.InvariantCulture,
+                  $"Tampering detected at sequence {record.ScopeSequence.Value}: digest mismatch."));
          }
 
          verifiedCount++;
-         lastSequence = effectiveSequence;
+         lastSequence = record.ScopeSequence;
          lastHash = record.Hash;
          expectedPrevious = record.Hash;
-         expectedSequence = effectiveSequence.Next();
+         expectedSequence = record.ScopeSequence.Next();
       }
 
       return AuditChainVerificationResult.Valid(verifiedCount, lastSequence, lastHash);

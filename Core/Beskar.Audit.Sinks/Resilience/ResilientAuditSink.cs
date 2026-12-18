@@ -11,10 +11,13 @@ namespace Beskar.Audit.Sinks.Resilience;
 /// </summary>
 public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, IDisposable
 {
+   private const int ReplayChunkSize = 256;
+
    private readonly IAuditSink _primary;
    private readonly ResilientAuditSinkOptions _options;
    private readonly FileAuditSink? _fallbackWal;
    private readonly Lock _circuitGate = new();
+   private readonly SemaphoreSlim _replayGate = new(1, 1);
 
    private int _consecutiveFailures;
    private DateTimeOffset _circuitOpenUntilUtc = DateTimeOffset.MinValue;
@@ -75,9 +78,7 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
             if (attempt < attempts - 1)
             {
                _options.OnRetry?.Invoke(_options.SinkName, attempt + 1);
-               var multiplier = 1 << Math.Min(attempt, 6);
-               var delay = TimeSpan.FromMilliseconds(_options.BaseRetryDelay.TotalMilliseconds * multiplier);
-               await Task.Delay(delay, ct).ConfigureAwait(false);
+               await DelayRetryAsync(attempt, ct).ConfigureAwait(false);
             }
          }
       }
@@ -122,9 +123,7 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
             if (attempt < attempts - 1)
             {
                _options.OnRetry?.Invoke(_options.SinkName, attempt + 1);
-               var multiplier = 1 << Math.Min(attempt, 6);
-               var delay = TimeSpan.FromMilliseconds(_options.BaseRetryDelay.TotalMilliseconds * multiplier);
-               await Task.Delay(delay, ct).ConfigureAwait(false);
+               await DelayRetryAsync(attempt, ct).ConfigureAwait(false);
             }
          }
       }
@@ -157,36 +156,55 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
          return 0;
       }
 
-      var files = _fallbackWal.GetLogFiles();
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-      if (files.Count == 0)
+      await _replayGate.WaitAsync(ct).ConfigureAwait(false);
+
+      try
       {
-         return 0;
+         var sealedFiles = await _fallbackWal.RotateAndSnapshotClosedSegmentsAsync(ct).ConfigureAwait(false);
+
+         if (sealedFiles.Count == 0)
+         {
+            return 0;
+         }
+
+         var totalReplayed = 0;
+
+         for (var i = 0; i < sealedFiles.Count; i++)
+         {
+            var file = sealedFiles[i];
+            var records = await FileAuditSink.ReadFilesAsync([file], ct).ConfigureAwait(false);
+
+            if (records.Count > 0)
+            {
+               for (var offset = 0; offset < records.Count; offset += ReplayChunkSize)
+               {
+                  var chunkSize = Math.Min(ReplayChunkSize, records.Count - offset);
+                  var chunk = offset == 0 && chunkSize == records.Count
+                     ? records
+                     : records.GetRange(offset, chunkSize);
+
+                  await _primary.WriteBatchAsync(chunk, ct).ConfigureAwait(false);
+               }
+
+               totalReplayed += records.Count;
+            }
+
+            await _fallbackWal.DeleteFilesAsync([file], ct).ConfigureAwait(false);
+         }
+
+         if (totalReplayed > 0)
+         {
+            RecordSuccess();
+         }
+
+         return totalReplayed;
       }
-
-      var records = new List<AuditRecord>();
-      var query = new AuditQuery
+      finally
       {
-         SortDirection = AuditSortDirection.Ascending,
-         Limit = 0
-      };
-
-      await foreach (var record in _fallbackWal.QueryAsync(query, ct).ConfigureAwait(false))
-      {
-         records.Add(record);
+         _replayGate.Release();
       }
-
-      if (records.Count == 0)
-      {
-         await _fallbackWal.DeleteFilesAsync(files, ct).ConfigureAwait(false);
-         return 0;
-      }
-
-      await _primary.WriteBatchAsync(records, ct).ConfigureAwait(false);
-      RecordSuccess();
-
-      await _fallbackWal.DeleteFilesAsync(files, ct).ConfigureAwait(false);
-      return records.Count;
    }
 
    /// <inheritdoc />
@@ -234,6 +252,18 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
             _circuitOpenUntilUtc = _options.TimeProvider.GetUtcNow() + _options.CircuitBreakerOpenDuration;
          }
       }
+   }
+
+   private async ValueTask DelayRetryAsync(int attempt, CancellationToken ct)
+   {
+      if (_options.BaseRetryDelay <= TimeSpan.Zero)
+      {
+         return;
+      }
+
+      var multiplier = 1 << Math.Min(attempt, 6);
+      var delay = TimeSpan.FromMilliseconds(_options.BaseRetryDelay.TotalMilliseconds * multiplier);
+      await Task.Delay(delay, _options.TimeProvider, ct).ConfigureAwait(false);
    }
 
    private async ValueTask SpillOrThrowAsync(

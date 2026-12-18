@@ -22,10 +22,13 @@ public sealed class FileAuditSink
    private const int MaxRetainedWriteBufferCapacity = 64 * 1024;
 
    private readonly FileAuditSinkOptions _options;
-   private readonly IAuditHasher? _hasher;
+   private readonly IAuditHasher _hasher;
+   private readonly string _normalizedDirectoryPrefix;
    private readonly SemaphoreSlim _ioGate = new(1, 1);
+
    private ArrayBufferWriter<byte> _writeBuffer = new(512);
    private FileStream? _stream;
+
    private string? _currentFilePath;
    private int _segmentCounter;
    private int _disposed;
@@ -34,14 +37,19 @@ public sealed class FileAuditSink
    public FileAuditSink(FileAuditSinkOptions options, IAuditHasher? hasher = null)
    {
       _options = options ?? throw new ArgumentNullException(nameof(options));
-      _hasher = hasher;
+      _hasher = hasher ?? DefaultAuditHasher.Instance;
 
       if (string.IsNullOrWhiteSpace(options.DirectoryPath))
       {
          throw new ArgumentException("DirectoryPath must not be empty.", nameof(options));
       }
 
-      Directory.CreateDirectory(_options.DirectoryPath);
+      ValidateFilePrefix(options.FilePrefix);
+
+      var fullDir = Path.GetFullPath(_options.DirectoryPath);
+      _normalizedDirectoryPrefix = Path.TrimEndingDirectorySeparator(fullDir) + Path.DirectorySeparatorChar;
+
+      Directory.CreateDirectory(fullDir);
    }
 
    /// <summary>Creates a rolling NDJSON file audit sink targeting <paramref name="directoryPath"/>.</summary>
@@ -71,6 +79,8 @@ public sealed class FileAuditSink
 
       try
       {
+         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
          ResetWriteBuffer();
          AuditNdjsonCodec.WriteLine(_writeBuffer, record);
 
@@ -99,10 +109,17 @@ public sealed class FileAuditSink
          return;
       }
 
+      for (var i = 0; i < records.Count; i++)
+      {
+         ArgumentNullException.ThrowIfNull(records[i]);
+      }
+
       await _ioGate.WaitAsync(ct).ConfigureAwait(false);
 
       try
       {
+         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
          for (var i = 0; i < records.Count; i++)
          {
             ResetWriteBuffer();
@@ -174,7 +191,7 @@ public sealed class FileAuditSink
 
       var limit = query.Limit <= 0 ? int.MaxValue : query.Limit;
       var start = query.Cursor.HasValue ? 0 : Math.Max(0, query.Offset);
-      var end = start >= matched.Count ? start : Math.Min(matched.Count, start + limit);
+      var end = start >= matched.Count ? start : start + Math.Min(matched.Count - start, limit);
 
       for (var i = start; i < end; i++)
       {
@@ -276,6 +293,7 @@ public sealed class FileAuditSink
                   }
 
                   await output.FlushAsync(ct).ConfigureAwait(false);
+                  output.Flush(flushToDisk: true);
                }
 
                File.Move(tempPath, filePath, overwrite: true);
@@ -300,17 +318,51 @@ public sealed class FileAuditSink
          return;
       }
 
+      var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+      var validatedPaths = new string[filesToDelete.Count];
+
+      for (var i = 0; i < filesToDelete.Count; i++)
+      {
+         var rawPath = filesToDelete[i];
+
+         if (string.IsNullOrWhiteSpace(rawPath))
+         {
+            throw new ArgumentException("File path must not be null or whitespace.", nameof(filesToDelete));
+         }
+
+         var fullPath = Path.GetFullPath(rawPath);
+
+         if (!fullPath.StartsWith(_normalizedDirectoryPrefix, comparison))
+         {
+            throw new ArgumentException($"Path '{rawPath}' is outside the audit sink directory.", nameof(filesToDelete));
+         }
+
+         validatedPaths[i] = fullPath;
+      }
+
       await _ioGate.WaitAsync(ct).ConfigureAwait(false);
 
       try
       {
-         await CloseActiveStreamAsync(ct).ConfigureAwait(false);
-
-         for (var i = 0; i < filesToDelete.Count; i++)
+         if (_currentFilePath is not null)
          {
-            if (File.Exists(filesToDelete[i]))
+            var currentFull = Path.GetFullPath(_currentFilePath);
+
+            for (var i = 0; i < validatedPaths.Length; i++)
             {
-               File.Delete(filesToDelete[i]);
+               if (string.Equals(validatedPaths[i], currentFull, comparison))
+               {
+                  await CloseActiveStreamAsync(ct).ConfigureAwait(false);
+                  break;
+               }
+            }
+         }
+
+         for (var i = 0; i < validatedPaths.Length; i++)
+         {
+            if (File.Exists(validatedPaths[i]))
+            {
+               File.Delete(validatedPaths[i]);
             }
          }
       }
@@ -318,6 +370,57 @@ public sealed class FileAuditSink
       {
          _ioGate.Release();
       }
+   }
+
+   internal async ValueTask<IReadOnlyList<string>> RotateAndSnapshotClosedSegmentsAsync(CancellationToken ct = default)
+   {
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+      await _ioGate.WaitAsync(ct).ConfigureAwait(false);
+
+      try
+      {
+         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+         await CloseActiveStreamAsync(ct).ConfigureAwait(false);
+         return GetLogFiles();
+      }
+      finally
+      {
+         _ioGate.Release();
+      }
+   }
+
+   internal static async Task<List<AuditRecord>> ReadFilesAsync(IReadOnlyList<string> filePaths, CancellationToken ct = default)
+   {
+      var results = new List<AuditRecord>();
+
+      for (var i = 0; i < filePaths.Count; i++)
+      {
+         var path = filePaths[i];
+
+         if (!File.Exists(path))
+         {
+            continue;
+         }
+
+         await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+         using var reader = new StreamReader(stream, Encoding.UTF8);
+
+         while (await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
+         {
+            if (string.IsNullOrWhiteSpace(line))
+            {
+               continue;
+            }
+
+            if (TryParseLine(line, out var record) && record is not null)
+            {
+               results.Add(record);
+            }
+         }
+      }
+
+      return results;
    }
 
    /// <inheritdoc />
@@ -370,33 +473,45 @@ public sealed class FileAuditSink
 
    private async Task<List<AuditRecord>> ReadAllMatchingAsync(AuditQuery query, CancellationToken ct)
    {
-      await FlushAsync(ct).ConfigureAwait(false);
+      await _ioGate.WaitAsync(ct).ConfigureAwait(false);
 
-      var files = GetLogFiles();
-      var results = new List<AuditRecord>();
-
-      for (var i = 0; i < files.Count; i++)
+      try
       {
-         await using var stream = new FileStream(files[i], FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-         using var reader = new StreamReader(stream, Encoding.UTF8);
-
-         while (await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
+         if (_stream is not null)
          {
-            if (string.IsNullOrWhiteSpace(line))
-            {
-               continue;
-            }
+            await _stream.FlushAsync(ct).ConfigureAwait(false);
+         }
 
-            if (TryParseLine(line, out var record)
-               && record is not null
-               && AuditQueryMatcher.Matches(record, query))
+         var files = GetLogFiles();
+         var results = new List<AuditRecord>();
+
+         for (var i = 0; i < files.Count; i++)
+         {
+            await using var stream = new FileStream(files[i], FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+
+            while (await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
             {
-               results.Add(record);
+               if (string.IsNullOrWhiteSpace(line))
+               {
+                  continue;
+               }
+
+               if (TryParseLine(line, out var record)
+                  && record is not null
+                  && AuditQueryMatcher.Matches(record, query))
+               {
+                  results.Add(record);
+               }
             }
          }
-      }
 
-      return results;
+         return results;
+      }
+      finally
+      {
+         _ioGate.Release();
+      }
    }
 
    private void EnsureStream(int incomingBytes)
@@ -413,11 +528,21 @@ public sealed class FileAuditSink
 
       if (_stream is null)
       {
-         _segmentCounter++;
          var stamp = DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture);
-         _currentFilePath = Path.Combine(
-            _options.DirectoryPath,
-            $"{_options.FilePrefix}-{stamp}-{_segmentCounter:D4}.ndjson");
+         string candidatePath;
+
+         do
+         {
+            _segmentCounter++;
+            var fileName = string.Create(
+               CultureInfo.InvariantCulture,
+               $"{_options.FilePrefix}-{stamp}-{_segmentCounter:D8}.ndjson");
+
+            candidatePath = Path.Combine(_options.DirectoryPath, fileName);
+         }
+         while (File.Exists(candidatePath));
+
+         _currentFilePath = candidatePath;
 
          _stream = new FileStream(
             _currentFilePath,
@@ -450,7 +575,23 @@ public sealed class FileAuditSink
       }
       else
       {
-         _writeBuffer.ResetWrittenCount();
+         _writeBuffer.Clear();
+      }
+   }
+
+   private static void ValidateFilePrefix(string? filePrefix)
+   {
+      if (string.IsNullOrWhiteSpace(filePrefix))
+      {
+         throw new ArgumentException("FilePrefix must not be empty.", nameof(filePrefix));
+      }
+
+      if (filePrefix is "." or ".."
+         || filePrefix.Contains("..", StringComparison.Ordinal)
+         || filePrefix.IndexOfAny(['/', '\\', '*', '?', ':']) >= 0
+         || filePrefix.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+      {
+         throw new ArgumentException($"FilePrefix '{filePrefix}' contains invalid path or wildcard characters.", nameof(filePrefix));
       }
    }
 
