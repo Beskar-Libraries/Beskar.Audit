@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using Beskar.Audit.Context;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Interfaces;
@@ -263,11 +264,14 @@ public sealed class AuditOperationScope : IAuditOperationScope
    private string BuildSummaryMessage(AuditOperationStatus status, double durationMs, int childCount)
       => status switch
       {
-         AuditOperationStatus.Failed =>
-            $"Operation '{OperationName}' failed after {durationMs:0.##}ms ({childCount} child event(s)): {_failureReason}",
-         AuditOperationStatus.Cancelled =>
-            $"Operation '{OperationName}' cancelled after {durationMs:0.##}ms ({childCount} child event(s))",
-         _ =>
-            $"Operation '{OperationName}' completed in {durationMs:0.##}ms ({childCount} child event(s))"
+         AuditOperationStatus.Failed => string.Create(
+            CultureInfo.InvariantCulture,
+            $"Operation '{OperationName}' failed after {durationMs:0.##}ms ({childCount} child event(s)): {_failureReason}"),
+         AuditOperationStatus.Cancelled => string.Create(
+            CultureInfo.InvariantCulture,
+            $"Operation '{OperationName}' cancelled after {durationMs:0.##}ms ({childCount} child event(s))"),
+         _ => string.Create(
+            CultureInfo.InvariantCulture,
+            $"Operation '{OperationName}' completed in {durationMs:0.##}ms ({childCount} child event(s))")
       };
 }

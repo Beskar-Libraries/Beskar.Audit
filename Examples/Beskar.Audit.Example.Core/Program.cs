@@ -72,12 +72,14 @@ using (AuditAmbientContext.Push(actorId: "u-mod", traceId: "trace-9001", clientI
       inviteCode: "INV-998877",
       reason: "Raid spam");
 
+   var v0 = default(GuildSettings);
    var v1 = new GuildSettings("Mandalore", 50, false, "mando@beskar.example", "etag-1");
    var v2 = v1 with { MaxMembers = 250, VerificationRequired = true, InternalEtag = "etag-2" };
    var v3 = v2 with { Name = "New Mandalore", MaxMembers = 500, InternalEtag = "etag-3" };
 
-   var diff1 = await recorder.ForGuild("guild-42").RecordDiffAsync("u-owner", "guild-42", in v1, in v2);
-   beforeSettingsChangeUtc = diff1!.OccurredAtUtc;
+   await recorder.ForGuild("guild-42").RecordDiffAsync("u-owner", "guild-42", in v0, in v1);
+   var diff2 = await recorder.ForGuild("guild-42").RecordDiffAsync("u-owner", "guild-42", in v1, in v2);
+   beforeSettingsChangeUtc = diff2!.OccurredAtUtc;
 
    await Task.Delay(15);
    await recorder.ForGuild("guild-42").RecordDiffAsync("u-owner", "guild-42", in v2, in v3);

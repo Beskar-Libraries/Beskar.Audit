@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text.Json;
 using Beskar.Audit.Context;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Interfaces;
@@ -200,10 +201,15 @@ await using (var inspectDb = await dbFactory.CreateDbContextAsync())
    Console.WriteLine($"  Stored wrapped DEK length in SQLite: {storedKey.KeyBytes!.Length.ToString(CultureInfo.InvariantCulture)} bytes (12B nonce + 16B tag + 32B encrypted DEK)");
 }
 
+using var createDoc = JsonDocument.Parse(acmePage.Items[0].PayloadJson);
+var encryptedOwner = createDoc.RootElement.GetProperty("changes").GetProperty("ownerFullName").GetProperty("after").GetString()!;
+
+Console.WriteLine($"  Decrypted real SQLite ciphertext BEFORE shred: '{protector.Unprotect("OwnerFullName", encryptedOwner)}'");
+
 keyStore.ShredSubject("owner-acme");
 
 var acmeVerify = await reader.VerifyChainAsync(acmeScope);
-Console.WriteLine($"  Subject 'owner-acme' shredded; Unprotect returns '{protector.Unprotect("OwnerFullName", "enc:v1:owner-acme:AAAA")}'; chain valid={acmeVerify.IsValid}");
+Console.WriteLine($"  Decrypted real SQLite ciphertext AFTER shred:  '{protector.Unprotect("OwnerFullName", encryptedOwner)}'; chain valid={acmeVerify.IsValid}");
 
 Console.WriteLine();
 Console.WriteLine("=== 7. Retention Purge With Legal Hold ===");

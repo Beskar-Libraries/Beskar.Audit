@@ -29,6 +29,11 @@
     <Project Path="Examples/Beskar.Audit.Example.EntityFrameworkCore/Beskar.Audit.Example.EntityFrameworkCore.csproj" />
     <Project Path="Examples/Beskar.Audit.Example.Localization/Beskar.Audit.Example.Localization.csproj" />
     <Project Path="Examples/Beskar.Audit.Example.PostgreSql/Beskar.Audit.Example.PostgreSql.csproj" />
+    <Project Path="Examples/Beskar.Audit.Example.ResiliencePipeline/Beskar.Audit.Example.ResiliencePipeline.csproj" />
+    <Project Path="Examples/Beskar.Audit.Example.SecurityOps/Beskar.Audit.Example.SecurityOps.csproj" />
+    <Project Path="Examples/Beskar.Audit.Example.TamperForensics/Beskar.Audit.Example.TamperForensics.csproj" />
+    <Project Path="Examples/Beskar.Audit.Example.TimeTravel/Beskar.Audit.Example.TimeTravel.csproj" />
+    <Project Path="Examples/Beskar.Audit.Example.Upcasting/Beskar.Audit.Example.Upcasting.csproj" />
   </Folder>
   <Folder Name="/Generators/">
     <Project Path="Generators/Beskar.Audit.Generator/Beskar.Audit.Generator.csproj" />

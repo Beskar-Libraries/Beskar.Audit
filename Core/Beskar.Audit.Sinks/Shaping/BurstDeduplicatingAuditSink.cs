@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Beskar.Audit.Contracts.Interfaces;
@@ -214,7 +215,9 @@ public sealed class BurstDeduplicatingAuditSink(
          ActorId = source.ActorId,
          TargetId = source.TargetId,
          SubjectId = source.SubjectId,
-         Message = $"{baseMessage} [repeated {bucket.SuppressedCount} more time(s) over {spanSeconds:0.##}s]",
+         Message = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{baseMessage} [repeated {bucket.SuppressedCount} more time(s) over {spanSeconds:0.##}s]"),
          PayloadUtf8 = source.PayloadUtf8,
          ExtraUtf8 = extraBuffer.WrittenSpan.ToArray(),
          TraceId = source.TraceId,

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Interfaces;
 using Beskar.Audit.Contracts.Models;
@@ -158,8 +159,9 @@ public sealed class AuditThresholdRule : IAuditAnomalyRule
          bucket.CooldownUntilUtc = nowUtc + Cooldown;
          bucket.Timestamps.Clear();
 
-         var summary =
-            $"Rule '{Name}' triggered: {matchCount} matching event(s) within {Window.TotalSeconds:0.#}s for key '{groupKey}' (last: {record.EventCode}).";
+         var summary = string.Create(
+            CultureInfo.InvariantCulture,
+            $"Rule '{Name}' triggered: {matchCount} matching event(s) within {Window.TotalSeconds:0.#}s for key '{groupKey}' (last: {record.EventCode}).");
 
          return new AuditAlert(
             AuditAlertId.NewId(nowUtc),
