@@ -129,14 +129,14 @@ var checkpoint = AuditChainVerifier.CreateCheckpoint(scope, latestRecord.ScopeSe
 
 keyStore.ShredSubject("u-raider");
 
-banRecord.TryReadPayload<MemberBannedEvent>(out var afterShred, protector: protector);
+var decodedAfterShred = banRecord.TryReadPayload<MemberBannedEvent>(out var afterShred, protector: protector);
 
 var chainProof = await AuditChainVerifier.VerifyAsync(
    scopedReader.QueryAsync(new AuditQuery { SortDirection = AuditSortDirection.Ascending, Limit = 0 }),
    checkpoint,
    ecdsaSigner);
 
-Console.WriteLine($"  Decrypted email AFTER GDPR shred: {afterShred.MemberEmail}");
+Console.WriteLine($"  Decrypted email AFTER GDPR shred: {(decodedAfterShred ? afterShred.MemberEmail : "<unreadable>")}");
 Console.WriteLine($"  Hash chain + ECDSA signature valid AFTER shred: {chainProof.IsValid} ({chainProof.VerifiedCount.ToString(CultureInfo.InvariantCulture)} verified)");
 
 Console.WriteLine();

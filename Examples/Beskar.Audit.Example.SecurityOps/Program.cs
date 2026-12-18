@@ -90,31 +90,22 @@ using var streamCts = new CancellationTokenSource();
 var socStreamEvents = new List<string>();
 var alphaStreamEvents = new List<string>();
 
+var socStream = liveStream.SubscribeAsync(minSeverity: AuditSeverity.Warning, ct: streamCts.Token);
+var alphaStream = liveStream.SubscribeAsync(scopeFilter: new AuditScopeKey("tenant", "alpha"), ct: streamCts.Token);
+
 var socTask = Task.Run(async () =>
 {
-   try
+   await foreach (var item in socStream)
    {
-      await foreach (var item in liveStream.SubscribeAsync(minSeverity: AuditSeverity.Warning, ct: streamCts.Token))
-      {
-         socStreamEvents.Add(item.EventCode);
-      }
-   }
-   catch (OperationCanceledException)
-   {
+      socStreamEvents.Add(item.EventCode);
    }
 });
 
 var alphaTask = Task.Run(async () =>
 {
-   try
+   await foreach (var item in alphaStream)
    {
-      await foreach (var item in liveStream.SubscribeAsync(scopeFilter: new AuditScopeKey("tenant", "alpha"), ct: streamCts.Token))
-      {
-         alphaStreamEvents.Add(item.EventCode);
-      }
-   }
-   catch (OperationCanceledException)
-   {
+      alphaStreamEvents.Add(item.EventCode);
    }
 });
 
@@ -131,8 +122,7 @@ await recorder.ForTenant("alpha").PermissionGrantedAsync("u-root", "u-bob", "bil
 await recorder.ForTenant("alpha").PermissionGrantedAsync("u-root", "u-bob", "iam.admin");
 await recorder.ForTenant("beta").PermissionGrantedAsync("u-beta-admin", "u-carol", "docs.read");
 
-await Task.Delay(30);
-await streamCts.CancelAsync();
+liveStream.Dispose();
 await Task.WhenAll(socTask, alphaTask);
 
 var anomalyRecords = await store.CountAsync(new AuditQuery { EventCodes = [AuditAnomalyEngine.AnomalyEventCode] });

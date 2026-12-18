@@ -68,7 +68,7 @@ services.AddBeskarAudit()
 
 - Backoff delay doubles per attempt (`BaseRetryDelay * 2^attempt`, capped at `2^6`).
 - After `CircuitBreakerFailureThreshold` consecutive failed operations, `IsCircuitOpen` turns `true` for `CircuitBreakerOpenDuration` and writes immediately spill to the WAL (or throw if no `FallbackWalDirectory` is set).
-- Once the primary recovers, call `await resilientSink.ReplayFallbackAsync()` to replay all spilled NDJSON records in ascending order via `WriteBatchAsync`, close the circuit, and delete replayed WAL files.
+- Once the primary recovers, call `await resilientSink.ReplayFallbackAsync()` (resolve via `provider.GetServices<IAuditSink>().OfType<ResilientAuditSink>()` or keep the instance) to rotate/snapshot closed WAL segments, replay all spilled NDJSON records in ascending order via `WriteBatchAsync`, close the circuit, and delete only the replayed WAL files.
 
 ## `WebhookAuditSink`
 
@@ -86,10 +86,10 @@ services.AddBeskarAudit()
    });
 ```
 
-Verify incoming webhook requests on the receiver in constant time:
+Verify incoming webhook requests on the receiver in constant time (covering both `X-Beskar-Timestamp` and raw request body to prevent replay):
 
 ```csharp
-var valid = WebhookAuditSink.VerifySignature(rawBodyBytes, signatureHeader, webhookSecret);
+var valid = WebhookAuditSink.VerifySignature(rawBodyBytes, timestampHeader, signatureHeader, webhookSecret);
 ```
 
 See [Beskar.Audit.Example.ResiliencePipeline](../../Examples/Beskar.Audit.Example.ResiliencePipeline/Program.cs) and [Beskar.Audit.Example.SecurityOps](../../Examples/Beskar.Audit.Example.SecurityOps/Program.cs).

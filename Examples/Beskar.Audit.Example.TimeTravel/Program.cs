@@ -104,15 +104,15 @@ Console.WriteLine();
 Console.WriteLine("=== 5. Privacy-Aware Replay (Masked -> Decrypted -> GDPR Shredded) ===");
 
 var maskedReplay = await store.ReconstructStateAtAsync(scope, "acct-42", day4, protector: null);
-maskedReplay.TryGetField("billingContactEmail", out var maskedEmail);
-atDay4.TryGetField("billingContactEmail", out var clearEmail);
+var hasMasked = maskedReplay.TryGetField("billingContactEmail", out var maskedEmail);
+var hasClear = atDay4.TryGetField("billingContactEmail", out var clearEmail);
 
 keyStore.ShredSubject("acct-42");
 
 var shreddedReplay = await store.ReconstructStateAtAsync(scope, "acct-42", day4, protector: protector);
-shreddedReplay.TryGetField("billingContactEmail", out var erasedEmail);
+var hasErased = shreddedReplay.TryGetField("billingContactEmail", out var erasedEmail);
 
-Console.WriteLine($"  Without protector: {maskedEmail.RawJson}");
-Console.WriteLine($"  Authorized replay: {clearEmail.RawJson}");
-Console.WriteLine($"  After GDPR shred:  {erasedEmail.RawJson}");
+Console.WriteLine($"  Without protector: {(hasMasked ? maskedEmail.RawJson : "<missing>")}");
+Console.WriteLine($"  Authorized replay: {(hasClear ? clearEmail.RawJson : "<missing>")}");
+Console.WriteLine($"  After GDPR shred:  {(hasErased ? erasedEmail.RawJson : "<missing>")}");
 Console.WriteLine($"  Hash chain valid after shred: {(await store.VerifyChainAsync(scope)).IsValid}");

@@ -7,7 +7,7 @@ Native, NativeAOT-compatible PostgreSQL ingestion and querying built directly on
 ## Registration
 
 ```csharp
-services.AddBeskarAudit(o => o.HashChainMode = AuditHashChainMode.PerShard)
+services.AddBeskarAudit(o => o.HashChainMode = AuditHashChainMode.InRecorder)
    .AddPostgresCopySink(connectionString, o =>
    {
       o.Schema = "audit";
@@ -47,8 +47,8 @@ await PostgresAuditSchemaSql.EnsureMonthlyPartitionsAsync(
    dataSource, DateTimeOffset.UtcNow, monthsCount: 6, schema.EntriesTableName, schema.Schema);
 ```
 
-- **Partitioned layout**: `PRIMARY KEY (OccurredAtUtcTicks, Id) PARTITION BY RANGE (OccurredAtUtcTicks)` with child tables named `<EntriesTableName>_YYYY_MM`.
-- **O(1) retention drops**: drop expired months via `PostgresAuditSchemaSql.BuildDropMonthlyPartitionSql(year, month, table, schema)` with zero `VACUUM` overhead.
+- **Partitioned layout**: `PRIMARY KEY (OccurredAtUtcTicks, Id) PARTITION BY RANGE (OccurredAtUtcTicks)` with child tables named `<EntriesTableName>_YYYY_MM`. `EnsureSchemaAsync` creates non-`public` schemas automatically (`CREATE SCHEMA IF NOT EXISTS`), and `EnsureMonthlyPartitionsAsync` computes boundaries in UTC. No `DEFAULT` partition is created, so keep upcoming months provisioned ahead of time.
+- **O(1) retention drops**: drop expired months via `PostgresAuditSchemaSql.BuildDropMonthlyPartitionSql(year, month, table, schema)` with zero `VACUUM` overhead. Note that dropping an entire monthly partition bypasses row-level `LegalHoldScopes` and truncates older hash-chain history.
 - **Standalone SQL builders** (for migrations): `BuildEntriesTableSql`, `BuildPartitionedParentTableSql`, `BuildCheckpointsTableSql`, `GetMonthlyPartitionName`, `BuildCreateMonthlyPartitionSql`, `BuildDropMonthlyPartitionSql`.
 - **`UseSnakeCaseColumnNames = true`**: aligns every table and query with `EFCore.NamingConventions` `snake_case` columns.
 
@@ -57,8 +57,8 @@ await PostgresAuditSchemaSql.EnsureMonthlyPartitionsAsync(
 Implements `IAuditReader`, `IAuditPurgeable`, and `IAuditCheckpointStore` directly over parameterized `NpgsqlCommand`s:
 
 - **Keyset pagination**: uses PostgreSQL tuple comparisons `("OccurredAtUtcTicks", "Id") > (@c_ticks, @c_id)` (or `<` for descending) for constant-time deep paging.
-- **Native filtering**: `= ANY(@p_codes)` for `EventCodes` and `STRPOS` for `SearchText`.
+- **Native filtering**: `= ANY(@p_codes)` for `EventCodes` and case-insensitive `STRPOS(LOWER(...))` for `SearchText`.
 - **Signed checkpoints & verification**: `CreateAndStoreCheckpointAsync(scope, signer)`, `VerifyChainWithLatestCheckpointAsync(scope, verifier)`, `VerifyRangeFromCheckpointAsync(startCheckpoint, verifier, endCheckpoint)`.
-- **Row-level purging**: `PurgeExpiredAsync(policy)` deletes expired rows per category/severity while excluding `LegalHoldScopes`.
+- **Row-level purging**: `PurgeExpiredAsync(policy)` deletes expired rows transactionally per category (case-insensitive `LOWER(...)`) and severity while excluding `LegalHoldScopes` with NULL-safe `IS DISTINCT FROM` predicates.
 
 See [Beskar.Audit.Example.PostgreSql](../../Examples/Beskar.Audit.Example.PostgreSql/Program.cs) (includes a ready-to-run `docker-compose.yml` for PostgreSQL 17).

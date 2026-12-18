@@ -6,12 +6,12 @@ NativeAOT-compatible adapter for publishing and receiving `AuditRecord` streams 
 
 ## Topic Convention (`AuditMqttTopicConvention`)
 
-Default hierarchical layout (wildcard-safe; `/`, `+`, `#`, and `\0` are sanitized to `_`):
+Default hierarchical layout (wildcard-safe; `%`, `/`, `+`, `#`, and `\0` are percent-encoded to prevent cross-scope collisions):
 
 - Single record: `{prefix}/{scopeType}/{scopeId}/{category}/{eventCode}` (global scopes use `global/_`)
 - NDJSON batch: `{prefix}/batch`
 
-Filter builders: `BuildAllFilter()` (`{prefix}/#`), `BuildScopeFilter(scope)`, `BuildScopeTypeFilter(scopeType)`, `BuildCategoryFilter(category)`, `BuildEventCodeFilter(eventCode)`, and `BuildBatchFilter()`.
+Filter builders: `BuildAllFilter()` (`{prefix}/#`), `BuildScopeFilter(scope)` (`{prefix}/{scopeType}/{scopeId}/#`), `BuildScopeTypeFilter(scopeType)` (`{prefix}/{scopeType}/+/#`), `BuildCategoryFilter(category)`, `BuildEventCodeFilter(eventCode)`, and `BuildBatchFilter()`.
 
 ## Sending (`MqttAuditSink`)
 
@@ -25,14 +25,14 @@ services.AddBeskarAudit(o => o.HashChainMode = AuditHashChainMode.InRecorder)
       o.QualityOfService = QualityOfServiceType.AtLeastOnce;
       o.BatchMode = AuditMqttBatchMode.PerRecord; // PerRecord | SingleNdjsonMessage
       o.IncludeMetadataUserProperties = true;     // audit.id, audit.code, audit.severity, audit.category, audit.scope, audit.trace_id
-      o.HmacSecret = sharedSecret;                // MQTT 5.0 x-beskar-signature: sha256=<hex>
+      o.HmacSecret = sharedSecret;                // MQTT 5.0 topic-bound x-beskar-signature: sha256=<hex>
       o.ThrowOnPublishFailure = true;             // fail closed so ResilientAuditSink can retry/spill
    });
 ```
 
 - `BatchMode = AuditMqttBatchMode.SingleNdjsonMessage` packs `WriteBatchAsync` batches into one NDJSON message on `{prefix}/batch` (ideal behind [`BufferedAuditSink`](../Sinks/Buffering-And-Sharding.md)).
 - `TopicSelector` overrides the per-record topic when a custom hierarchy is needed.
-- Works on both MQTT 5.0 and MQTT 3.1.1 (HMAC signing and metadata headers require MQTT 5.0 user properties).
+- Works on both MQTT 5.0 and MQTT 3.1.1, but HMAC signing and metadata headers rely on MQTT 5.0 user properties — always use `MqttProtocolVersion.V50` when `HmacSecret` is enabled. Signatures are domain-separated and bound to both the MQTT topic and payload (`beskar-mqtt-v1`) to prevent cross-topic replay.
 
 ## Receiving on an `IMqttClient`
 
@@ -50,7 +50,7 @@ await using var receiver = await client.StartAuditReceiverAsync(
    });
 ```
 
-DI registration: `.AddMqttClientReceiver(targetSink, configure)`.
+DI registration: `.AddMqttClientReceiver(targetSink, configure)` (resolve `MqttAuditClientReceiver` and call `await receiver.StartAsync(ct)` on application startup).
 
 ### Async Live Stream (`SubscribeAuditStreamAsync` & `MqttAuditLiveStream`)
 Stream decoded records directly as an `IAsyncEnumerable<AuditRecord>` (breaking out of the loop unsubscribes automatically):
@@ -65,7 +65,7 @@ await foreach (var record in client.SubscribeAuditStreamAsync(
 }
 ```
 
-- Register `MqttAuditLiveStream` as the active distributed `IAuditLiveStream` via `.AddMqttLiveStream(...)`.
+- Register `MqttAuditLiveStream` as the active distributed `IAuditLiveStream` via `.AddMqttLiveStream(...)` (note: this registers `IAuditLiveStream`, not `IAuditSink`; pair with `.AddMqttSink(...)` if you also want recorder writes routed over MQTT). Scoped live streams subscribe to both `{prefix}/{scopeType}/{scopeId}/#` and `{prefix}/batch` so single and batched records are delivered.
 - For raw `Beskar.Mqtt` APIs (`SubscribeStream`, `WaitForMessageAsync`), pass `AuditMqttRecordDecoder.Instance` or `AuditMqttBatchDecoder.Instance`.
 
 ## Receiving Directly on `MqttServer` (`MqttServerAuditBridge`)

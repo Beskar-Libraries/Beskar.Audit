@@ -10,6 +10,7 @@ using Beskar.Audit.Sinks.Resilience;
 using Beskar.Audit.Sinks.Routing;
 using Beskar.Audit.Sinks.Shaping;
 
+// Demo secret only — load from a secret vault or KMS in production.
 const string WebhookSecret = "siem-shared-hmac-secret-2026";
 var walDirectory = Path.Combine(Path.GetTempPath(), "beskar-example-wal-" + Guid.NewGuid().ToString("N"));
 
@@ -88,7 +89,7 @@ try
    Console.WriteLine("=== 3. Filtered SIEM Routing + Signed HMAC-SHA256 Webhook + Disk WAL Failover ===");
 
    using var siemHandler = new SimulatedSiemHandler(WebhookSecret);
-   using var httpClient = new HttpClient(siemHandler);
+   using var httpClient = new HttpClient(siemHandler, disposeHandler: false);
    using var webhookSink = new WebhookAuditSink(
       new WebhookAuditSinkOptions
       {

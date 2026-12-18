@@ -17,8 +17,8 @@ services.AddBeskarAudit()
       o.FlushInterval = TimeSpan.FromMilliseconds(250);
       o.OverflowPolicy = AuditOverflowPolicy.Wait;
       o.OnFlushError = ex => logger.LogError(ex, "Audit batch flush failed");
-      o.OnBatchFlushed = count => metrics.RecordBatch(count);
-      o.OnDropped = count => metrics.RecordDrop(count);
+      o.OnBatchFlushed = count => metrics.RecordBatchFlushed(count);
+      o.OnDropped = count => metrics.RecordDropped(count);
    });
 ```
 
@@ -44,7 +44,7 @@ services.AddBeskarAudit(o => o.HashChainMode = AuditHashChainMode.PerShard)
 ```
 
 - **Strict per-scope ordering**: every event for a given `(ScopeType, ScopeId)` lands on the same shard worker, so order is preserved without cross-core locks.
-- **Lock-free per-shard hash chaining**: when `AssignHashChainPerShard = true`, each shard computes `ScopeSequence`, `PreviousHash`, and `Hash` using the injected `IAuditHasher` with zero contention across scopes. Set `AuditOptions.HashChainMode = AuditHashChainMode.PerShard` so the recorder does not double-hash.
+- **Lock-free per-shard hash chaining**: when `AssignHashChainPerShard = true`, each shard computes `ScopeSequence`, `PreviousHash`, and `Hash` using the injected `IAuditHasher` with zero contention across scopes. Set `AuditRecorderOptions.HashChainMode = AuditHashChainMode.PerShard` so the recorder does not double-hash. Note that per-shard chain heads live in memory per process (for multi-pod durability across restarts, use `TransactionalStore` in EF Core or persist/restore heads externally).
 - Constructor overload `ShardedBufferedAuditSink(Func<int, IAuditSink> shardSinkFactory, ...)` allows dedicated per-shard downstream sinks (e.g., separate file segments or connections).
 - Exposes `ShardCount`, `DroppedCount`, `GetShardIndex(AuditScopeKey)`, `FlushAsync()`, and `CompleteAndFlushAsync()`.
 

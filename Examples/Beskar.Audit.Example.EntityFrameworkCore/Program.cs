@@ -24,8 +24,9 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 
-await using var sharedSqlite = new SqliteConnection("DataSource=beskar-ef-example;Mode=Memory;Cache=Shared");
-await sharedSqlite.OpenAsync();
+const string sqliteConnectionString = "DataSource=beskar-ef-example;Mode=Memory;Cache=Shared";
+await using var keepAliveSqlite = new SqliteConnection(sqliteConnectionString);
+await keepAliveSqlite.OpenAsync();
 
 var masterKek = RandomNumberGenerator.GetBytes(32);
 var siemSink = new ConsoleSiemSink();
@@ -33,7 +34,7 @@ var services = new ServiceCollection();
 
 services.AddDbContextFactory<AppDbContext>((provider, options) =>
 {
-   options.UseSqlite(sharedSqlite);
+   options.UseSqlite(sqliteConnectionString);
    options.AddInterceptors(provider.GetRequiredService<BeskarAuditSaveChangesInterceptor>());
 });
 
@@ -171,6 +172,7 @@ Console.WriteLine($"  Bulk-inserted 500 chained + outbox rows in {sw.Elapsed.Tot
 Console.WriteLine();
 Console.WriteLine("=== 5. Signed Checkpoint + O(delta) Hash-Chain Verification ===");
 
+// Demo secret only — load from a secret vault or KMS in production.
 using var hmacSigner = new HmacAuditCheckpointSigner("ef-checkpoint-signing-key-32bytes", "ef-k1");
 var tenant1Scope = new AuditScopeKey("tenant", "tenant-1");
 var checkpoint = await reader.CreateAndStoreCheckpointAsync(tenant1Scope, hmacSigner);

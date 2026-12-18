@@ -6,7 +6,7 @@ High-throughput, NativeAOT-compatible, source-generated auditing framework for .
 
 | Package | Role |
 | --- | --- |
-| `Beskar.Audit.Contracts` | Zero-dependency primitives, attributes, enums, models, and interfaces. Safe to reference from domain libraries. |
+| `Beskar.Audit.Contracts` | Lightweight primitives (`Beskar.Memory`), attributes, enums, models, and interfaces. Safe to reference from domain libraries. |
 | `Beskar.Audit` | Core recorder, redaction, AES-256-GCM crypto-shredding, hash chains, checkpoints, hydration, time-travel, live streaming, anomaly detection, upcasting, exports, telemetry, and bundled Roslyn source generator. |
 | `Beskar.Audit.Sinks` | In-memory, rotating NDJSON file, composite, filtered, buffered, sharded, sampling, burst-deduplicating, resilient (WAL failover), and HMAC webhook sinks. |
 | `Beskar.Audit.EntityFrameworkCore` | `SaveChanges` interceptor, scoped/factory sinks, chunked parameterized bulk insert, transactional outbox relay, durable Master-KEK subject key store, and query/checkpoint/purge reader. |
@@ -38,7 +38,7 @@ await recorder.ForGuild("g-42").MemberBannedAsync("u-mod", "u-raider", "Spam");
 ## Feature Guides
 
 ### Core
-- [Events & Source Generator](Core/Events-And-Source-Generator.md) — `[AuditEvent]`, role markers, generated scope facades, catalog, diagnostics (`BA0001`–`BA0011`).
+- [Events & Source Generator](Core/Events-And-Source-Generator.md) — `[AuditEvent]`, role markers, generated scope facades, catalog, diagnostics (`BA0001`–`BA0012`).
 - [Auto-Diffs](Core/Auto-Diffs.md) — `[AuditDiff]`, `RecordDiffAsync`, collection and dictionary diffing.
 - [Context & Operations](Core/Context-And-Operations.md) — `AuditAmbientContext`, enrichers, nested `BeginOperation` trees.
 - [Localization](Core/Localization.md) — compile-time multi-language templates, split partials, assembly packs, BCP-47 fallback, `Accept-Language`.

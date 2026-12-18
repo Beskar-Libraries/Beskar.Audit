@@ -15,7 +15,7 @@
       <Copyright>Copyright (c) Marvin Drude</Copyright>
       <PackageLicenseExpression>MIT</PackageLicenseExpression>
       <PackageReadmeFile>README.md</PackageReadmeFile>
-      <PackageTags>Audit Auditing Logging Compliance GDPR Cryptography HashChain SourceGenerator Roslyn Performance LowAllocation AOT EntityFrameworkCore PostgreSQL AspNetCore</PackageTags>
+      <PackageTags>Audit Auditing Logging Compliance GDPR Cryptography HashChain SourceGenerator Roslyn Performance LowAllocation AOT EntityFrameworkCore PostgreSQL MQTT</PackageTags>
       <PublishRepositoryUrl>true</PublishRepositoryUrl>
       <RepositoryUrl>https://github.com/Beskar-Libraries/Beskar.Audit</RepositoryUrl>
       <IncludeSymbols>true</IncludeSymbols>
@@ -28,10 +28,6 @@
    <PropertyGroup>
       <IsPackable Condition="'$(IsPackable)' == ''">false</IsPackable>
       <NoWarn>$(NoWarn);CS1591</NoWarn>
-   </PropertyGroup>
-
-   <PropertyGroup Condition="$(MSBuildProjectName.EndsWith('.Tests'))">
-      <TestInParallel>false</TestInParallel>
    </PropertyGroup>
 
    <ItemGroup Condition="'$(IsPackable)' == 'true'">

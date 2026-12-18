@@ -85,9 +85,11 @@ try
    {
       var content = await File.ReadAllTextAsync(file, Encoding.UTF8);
 
-      if (content.Contains("500.00", StringComparison.Ordinal))
+      var index = content.IndexOf("500.00", StringComparison.Ordinal);
+
+      if (index >= 0)
       {
-         var modified = content.Replace("500.00", "500.01", StringComparison.Ordinal);
+         var modified = string.Concat(content.AsSpan(0, index), "500.01", content.AsSpan(index + 6));
          await File.WriteAllTextAsync(file, modified, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
          tamperedFile = Path.GetFileName(file);
          break;

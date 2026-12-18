@@ -31,7 +31,11 @@ public sealed class SimulatedSiemHandler(string hmacSecret) : HttpMessageHandler
          ? values.FirstOrDefault()
          : null;
 
-      if (!WebhookAuditSink.VerifySignature(payload, signature, hmacSecret))
+      var timestamp = request.Headers.TryGetValues("X-Beskar-Timestamp", out var timestampValues)
+         ? timestampValues.FirstOrDefault()
+         : null;
+
+      if (!WebhookAuditSink.VerifySignature(payload, timestamp, signature, hmacSecret))
       {
          return new HttpResponseMessage(HttpStatusCode.Unauthorized);
       }

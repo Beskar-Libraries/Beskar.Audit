@@ -47,7 +47,7 @@ services.AddBeskarAudit()
 ```
 
 - `EnableTransactionalHashChain = true` maintains monotonic `ScopeSequence` and `Hash` across multiple pods via concurrency-token-protected `AuditScopeHeadEntity` rows.
-- `UseBulkInsert = true` uses `ParameterizedSqlBulkInserter` (provider-agnostic multi-row `INSERT` in <=900 parameter chunks) when transactional chaining and outbox are off.
+- `UseBulkInsert = true` uses `ParameterizedSqlBulkInserter` (provider-agnostic multi-row `INSERT` respecting EF Core `RelationalTypeMapping`s, `CommandTimeout`, and <=900-parameter / <=1,000-row chunks) both standalone and alongside `EnableTransactionalHashChain` / `EnableOutbox` inside a single execution-strategy-wrapped transaction. Note that SQLite ignores `o.Schema`.
 
 ## Automatic `SaveChanges` Auditing
 
@@ -80,7 +80,7 @@ services.AddDbContextFactory<AppDbContext>((sp, opts) =>
    opts.UseSqlite(connStr).AddInterceptors(sp.GetRequiredService<BeskarAuditSaveChangesInterceptor>()));
 ```
 
-Captures `Added`, `Modified`, and `Deleted` entities in the same transaction, honors `[AuditIgnore]`, `[AuditRedact]`, `[AuditHash]`, `[AuditPersonalData]`, and `[AuditPropertyName]`, and enriches from `AuditAmbientContext` and registered `IAuditContextEnricher`s.
+Captures `Added`, `Modified` (including detached `db.Update(...)`), and `Deleted` entities, honors `[AuditIgnore]`, `[AuditRedact]`, `[AuditHash]`, `[AuditPersonalData]`, and `[AuditPropertyName]` on both public and non-public mapped properties, and enriches from `AuditAmbientContext` and registered `IAuditContextEnricher`s. Client-generated keys, updates, and deletes stage atomically in `SavingChanges` (with automatic `ChangeTracker` rollback on failed/canceled saves); database-generated `Added` keys (`IDENTITY`/`AUTOINCREMENT`) are captured in `SavedChanges` once the database assigns the primary key.
 
 ## Reader, Checkpoints & Purging (`EfCoreAuditReader<TContext>`)
 
@@ -107,7 +107,7 @@ services.AddBeskarAudit()
 var batch = await relay.ProcessBatchAsync(ct); // (Processed, Failed, DeadLettered)
 ```
 
-Also exposes `GetPendingCountAsync()`, `GetDeadLetterCountAsync()`, and `RequeueDeadLettersAsync()`.
+Also exposes `GetPendingCountAsync()`, `GetDeadLetterCountAsync()`, and `RequeueDeadLettersAsync()`. On relational providers, `ProcessBatchAsync` claims due rows using an atomic compare-and-swap lease on `NextAttemptAtUtcTicks` to avoid multi-pod duplicate delivery.
 
 ## Durable Subject Key Store (`EfCoreAuditSubjectKeyStore<TContext>`)
 
@@ -119,7 +119,7 @@ services.AddBeskarAudit()
    .AddEfCoreSubjectKeyStore<AppDbContext>(masterKek32);
 ```
 
-- When a 32-byte `masterKek32` is provided, DEKs are wrapped at rest with AES-256-GCM (12B nonce + 16B tag + 32B ciphertext, AAD = `subjectId`).
+- When a 32-byte `masterKek32` is provided, DEKs are wrapped at rest with AES-256-GCM (12B nonce + 16B tag + 32B ciphertext, AAD = `subjectId`). Unwrapped DEKs are cached in memory with a bounded TTL (`DefaultCacheTtl = 1 minute`, configurable via `cacheTtl`) so shredding propagates across pods automatically. Automatic KEK rotation is not built in.
 - Uses lazy `IDbContextFactory<TContext>` resolution internally, so it can safely share the same `DbContext` with `BeskarAuditSaveChangesInterceptor` without DI cycles.
 
 See [Beskar.Audit.Example.EntityFrameworkCore](../../Examples/Beskar.Audit.Example.EntityFrameworkCore/Program.cs).

@@ -31,7 +31,7 @@ op.AddDetail("ticket", "INC-42");
 
 await recorder.ForGuild("g-42").MemberBannedAsync("u-mod", "u-1", "a@b.com", "INV-1234", "Raid");
 
-// Optional: op.MarkFailed("timeout"); or op.MarkFailed(exception); or op.MarkCancelled();
+// Optional: op.MarkFailed("timeout"); or op.MarkCancelled(); (MarkFailed(Exception) is on concrete AuditOperationScope)
 ```
 
 - Summary event codes are `<operationName>.completed`, `<operationName>.failed` (escalates severity to at least `Warning`), or `<operationName>.cancelled`.

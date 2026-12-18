@@ -42,8 +42,8 @@ var v3Utf8 = upcasterPipeline.Upcast(
 PaymentChargedEvent.TryReadPayloadJson(v3Utf8.Span, out var typedEvent);
 ```
 
-- Steps chain automatically (`v1 -> v2 -> v3`) until `targetVersion` is reached or no further step exists.
+- Steps chain automatically (`v1 -> v2 -> v3`) until `targetVersion` is reached (never overshooting `targetVersion` if a step jumps past it) or no further step exists.
 - If `currentVersion >= targetVersion`, the input `ReadOnlyMemory<byte>` is returned directly with zero allocation.
-- Guarded against cyclic registrations (throws `InvalidOperationException` if a step does not advance `ToVersion > FromVersion`).
+- Guarded against cyclic registrations (throws `ArgumentException` if a step does not advance `ToVersion > FromVersion`).
 
 See [Beskar.Audit.Example.Upcasting](../../Examples/Beskar.Audit.Example.Upcasting/Program.cs).

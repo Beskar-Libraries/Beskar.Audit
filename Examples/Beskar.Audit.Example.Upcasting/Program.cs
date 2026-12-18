@@ -96,7 +96,10 @@ foreach (var record in page.Items)
       PaymentChargedEvent.EventVersion,
       record.PayloadUtf8);
 
-   PaymentChargedEvent.TryReadPayloadJson(upcastedUtf8.Span, out var typed);
+   if (!PaymentChargedEvent.TryReadPayloadJson(upcastedUtf8.Span, out var typed))
+   {
+      throw new InvalidOperationException($"Failed to decode upcasted payload for record {record.Id}.");
+   }
 
    Console.WriteLine(string.Create(
       CultureInfo.InvariantCulture,

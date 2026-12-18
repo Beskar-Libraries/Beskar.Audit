@@ -7,11 +7,14 @@ Each audit scope (`ScopeType:ScopeId` or global) can maintain a monotonic `Scope
 | Mode | Where hashes are stamped | Use case |
 | --- | --- | --- |
 | `Disabled` | None (default) | Maximum write speed when tamper proofs aren't required. |
-| `InRecorder` | Inside `AuditRecorder` (per-scope lock + `IAuditHashStateStore`) | Single-node services or tests. |
+| `InRecorder` | Inside `AuditRecorder` (recorder-wide lock + `IAuditHashStateStore`) | Single-node services or tests. |
 | `PerShard` | Lock-free inside `ShardedBufferedAuditSink` workers | High-throughput multi-core ingestion (e.g., PostgreSQL `COPY`). |
 | `TransactionalStore` | Inside the database transaction (`AuditScopeHeadEntity`) | Multi-pod services backed by EF Core. |
 
-`Sha256AuditHasher` length-prefixes every canonical field in big-endian bytes to prevent field-boundary collision attacks and uses `CryptographicOperations.FixedTimeEquals` for digest comparisons.
+`Sha256AuditHasher` (and `DefaultAuditHasher`) length-prefixes every canonical field — including forensic fields (`Id`, `Message`, `TraceId`, `CorrelationId`, `OperationId`, `ClientIp`, `UserAgent`) — in big-endian bytes to prevent field-boundary collision attacks and uses `CryptographicOperations.FixedTimeEquals` for digest comparisons.
+
+> [!NOTE]
+> `InRecorder` (with default `InMemoryAuditHashStateStore`) and `PerShard` chain heads live in memory per process. Do not place dropping, sampling, or filtering sinks downstream of `InRecorder` or `PerShard`, as omitted records break sequence continuity.
 
 ## Signed Checkpoints & O(delta) Verification
 

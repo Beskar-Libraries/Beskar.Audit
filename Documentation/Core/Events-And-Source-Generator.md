@@ -37,7 +37,7 @@ public readonly partial record struct MemberAddedEvent(
 ## Generated APIs
 
 - `IAuditEvent<T>` on the event type: `WritePayloadJson`, `ExtractMetadata`, `FormatMessage`, `TryReadPayloadJson`.
-- C# 14 `extension(IAuditRecorder)` methods in `Beskar.Audit.Generated`:
+- C# 14 `extension(IAuditRecorder)` methods in `Beskar.Audit.Generated` (emitted for `public` positional primary-constructor events with `public` parameter types):
   - Top-level: `await recorder.RecordMemberAddedAsync(...)`
   - Scoped facade: `await recorder.ForGuild("g-1").MemberAddedAsync(...)` (strips a leading scope-name prefix from the event type name automatically).
 - `AuditEventCatalog.Instance`: descriptor lookup, translation coverage, localized formatting, and entity extractors.
@@ -56,10 +56,11 @@ Primitives (`string`, `bool`, numeric types, `char`), `Guid`, `DateTime`, `DateT
 | `BA0004` | Error | More than one member carries the same role (`AuditScope`, `AuditActor`, `AuditTarget`, `AuditSubject`). |
 | `BA0005` | Error | Member combines more than one of `[AuditRedact]`, `[AuditHash]`, `[AuditPersonalData]`. |
 | `BA0006` | Error | Empty or whitespace `EventCode`. |
-| `BA0007` | Warning | Unprotected string/`IPAddress` property matches a sensitive token (`password`, `secret`, `email`, `token`, `iban`, `ssn`, etc.). |
+| `BA0007` | Warning | Unprotected string/`IPAddress` property matches a sensitive token (`password`, `secret`, `apikey`, `accesstoken`, `refreshtoken`, `authtoken`, `bearertoken`, `email`, `iban`, `ssn`, etc.). |
 | `BA0008` | Warning | Missing translation for a declared language (`Strict = false`). |
 | `BA0009` | Error | Template placeholder `{Name}` does not match any non-ignored property. |
 | `BA0010` | Error | Duplicate template declared for the same language on an event. |
 | `BA0011` | Error | Missing translation for a declared language (`Strict = true`). |
+| `BA0012` | Error | Unsupported `[AuditEvent]` or `[AuditDiff]` type shape (generic, abstract, static, `ref struct`, interface, or non-public/inaccessible type or constructor). |
 
 See [Beskar.Audit.Example.Core](../../Examples/Beskar.Audit.Example.Core/Program.cs).

@@ -17,16 +17,25 @@ using Beskar.Audit.Sinks.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 
-var connectionString = Environment.GetEnvironmentVariable("BESKAR_PG_CONNECTION")
+// Demo connection string only — load credentials from a secret manager in production.
+var customConnectionString = Environment.GetEnvironmentVariable("BESKAR_PG_CONNECTION");
+var connectionString = customConnectionString
    ?? "Host=localhost;Port=5439;Database=beskar_audit;Username=beskar;Password=beskar_dev_password";
+
+var allowSchemaReset = string.IsNullOrEmpty(customConnectionString)
+   || string.Equals(Environment.GetEnvironmentVariable("BESKAR_PG_RESET_DEMO_SCHEMA"), "true", StringComparison.OrdinalIgnoreCase);
 
 await using var dataSource = NpgsqlDataSource.Create(connectionString);
 
 try
 {
    await using var probeConn = await dataSource.OpenConnectionAsync();
-   await using var resetCmd = new NpgsqlCommand("DROP SCHEMA IF EXISTS audit_demo CASCADE; CREATE SCHEMA audit_demo;", probeConn);
-   await resetCmd.ExecuteNonQueryAsync();
+
+   if (allowSchemaReset)
+   {
+      await using var resetCmd = new NpgsqlCommand("DROP SCHEMA IF EXISTS audit_demo CASCADE;", probeConn);
+      await resetCmd.ExecuteNonQueryAsync();
+   }
 }
 catch (Exception ex)
 {

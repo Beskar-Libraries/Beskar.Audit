@@ -1,6 +1,6 @@
 <h1>
 <p align="center">
-   <img src="https://github.com/Beskar-Libraries/Beskar.Audit/blob/master/Resources/banner.png" alt="Logo" width="256" />
+   <img src="https://raw.githubusercontent.com/Beskar-Libraries/Beskar.Audit/master/Resources/banner.png" alt="Logo" width="256" />
    <br />
    Beskar.Audit
 </p>
@@ -52,8 +52,8 @@ Main reasons for why you should consider using `Beskar.Audit` for your next **Au
 - **Zero-N+1 Hydration & Time-Travel**: Batched entity resolution with TTL/negative caching and point-in-time entity state reconstruction from diff histories.
 - **Real-Time Ops & Compliance Exports**: Live filtered subscriptions, sliding-window anomaly detection (`AntiNuke`, `CredentialStuffing`), immutable schema upcasting, and streaming NDJSON, formula-safe CSV, and CEF:0 SIEM exports.
 - **Pluggable Sinks & Adapters**: Rotating NDJSON files, multi-core sharded buffering, trace-consistent sampling, burst coalescing, circuit-breaker WAL failover, HMAC webhooks, Entity Framework Core, native PostgreSQL binary `COPY` + monthly partitioning, and `Beskar.Mqtt` client/broker transport.
-- **Native OpenTelemetry & Metrics**: Built-in `System.Diagnostics.Metrics` (`Beskar.Audit`) and `ActivitySource` spans across recording, batching, retries, drops, and anomaly alerts.
-- **Comprehensive Test Suite**: Covered by automated deterministic tests (125) across all 7 test projects (contracts, core, source generator, sinks, Entity Framework Core, PostgreSQL, and MQTT).
+- **Native OpenTelemetry & Metrics**: Built-in `System.Diagnostics.Metrics` (`Beskar.Audit`) and `ActivitySource` spans for recording, write durations, and anomaly alerts, plus metric helpers for wiring sink batch/buffer/retry/drop callbacks.
+- **Comprehensive Test Suite**: Covered by automated deterministic tests (221) across all 7 test projects (contracts, core, source generator, sinks, Entity Framework Core, PostgreSQL, and MQTT).
 - **No external runtime dependencies** in core besides .NET and Beskar.
 
 ---
@@ -62,8 +62,8 @@ Main reasons for why you should consider using `Beskar.Audit` for your next **Au
 
 | Package / Project | Description | NuGet Link |
 | :--- | :--- | :--- |
-| **Beskar.Audit** | Core recorder, redaction, AES-256-GCM crypto-shredding, hash chains, checkpoints, hydration, time-travel, live streaming, anomaly detection, upcasting, exports, telemetry, and bundled Roslyn source generator. | [![NuGet Version](https://img.shields.io/nuget/v/Beskar.Audit.svg)](https://www.nuget.org/packages/Beskar.Audit/) |
-| **Beskar.Audit.Contracts** | Zero-dependency primitives, attributes, enums, models, and interfaces. Safe to reference from domain libraries. | [![NuGet Version](https://img.shields.io/nuget/v/Beskar.Audit.Contracts.svg)](https://www.nuget.org/packages/Beskar.Audit.Contracts/) |
+| **Beskar.Audit** | Core recorder, redaction, AES-256-GCM crypto-shredding, hash chains, checkpoints, hydration, time-travel, live streaming, anomaly detection, upcasting, exports, telemetry, `Beskar.Audit.Sinks`, and bundled Roslyn source generator. | [![NuGet Version](https://img.shields.io/nuget/v/Beskar.Audit.svg)](https://www.nuget.org/packages/Beskar.Audit/) |
+| **Beskar.Audit.Contracts** | Lightweight primitives (`Beskar.Memory`), attributes, enums, models, and interfaces. Safe to reference from domain libraries. | [![NuGet Version](https://img.shields.io/nuget/v/Beskar.Audit.Contracts.svg)](https://www.nuget.org/packages/Beskar.Audit.Contracts/) |
 | **Beskar.Audit.Sinks** | In-memory, rotating NDJSON file, composite, filtered, buffered, sharded, sampling, burst-deduplicating, resilient (disk WAL failover), and signed HMAC webhook sinks. | [![NuGet Version](https://img.shields.io/nuget/v/Beskar.Audit.Sinks.svg)](https://www.nuget.org/packages/Beskar.Audit.Sinks/) |
 | **Beskar.Audit.EntityFrameworkCore** | EF Core model configuration, automatic `SaveChanges` interceptor, scoped/factory sinks, chunked parameterized bulk insert, transactional outbox relay, durable Master-KEK key store, and query/checkpoint/purge reader. | [![NuGet Version](https://img.shields.io/nuget/v/Beskar.Audit.EntityFrameworkCore.svg)](https://www.nuget.org/packages/Beskar.Audit.EntityFrameworkCore/) |
 | **Beskar.Audit.PostgreSql** | NativeAOT PostgreSQL adapter with binary `COPY` ingestion, monthly range-partitioned DDL, `snake_case` layout support, keyset cursor reader, checkpoints, and retention purging over `NpgsqlDataSource`. | [![NuGet Version](https://img.shields.io/nuget/v/Beskar.Audit.PostgreSql.svg)](https://www.nuget.org/packages/Beskar.Audit.PostgreSql/) |
@@ -231,10 +231,10 @@ await foreach (var record in dashboardClient.SubscribeAuditStreamAsync(
 
 ### High-Level Capabilities
 
-* **Auto-Diffs & Time-Travel**: Compile-time before/after diffs (`[AuditDiff]`) and deterministic point-in-time state replay (`AuditStateReconstructor`).
+* **Auto-Diffs & Time-Travel**: Compile-time before/after diffs (`[AuditDiff]`) and deterministic point-in-time state replay (`AuditTimeTravel` / `AuditTimeTravelExtensions`).
 * **Privacy & GDPR Erasure**: `[AuditRedact]`, keyed `[AuditHash]`, `[AuditIgnore]`, and `[AuditPersonalData]` AES-256-GCM crypto-shredding via `IAuditSubjectKeyStore`.
-* **Multi-Language Formatting**: Compile-time templates (`[AuditTemplate]`, `[AuditLocalizationPack]`) with BCP-47 fallback and HTTP `Accept-Language` parsing.
-* **Batch Hydration & Tenant Isolation**: Zero-N+1 entity card resolution (`AuditBatchHydrator`, `CachingAuditBatchEntityResolver`), `TenantIsolatedAuditReader`, and meta-audited `AuditingAuditReader`.
+* **Multi-Language Formatting**: Compile-time templates (`[AuditTemplate]`, `[assembly: AuditEventTemplate(...)]`) with BCP-47 fallback and HTTP `Accept-Language` parsing.
+* **Batch Hydration & Tenant Isolation**: Zero-N+1 entity card resolution (`AuditBatchHydrator`, `CachingAuditBatchEntityResolver`), `ScopedAuditReader`, and meta-audited `AuditingAuditReader`.
 * **Resilience, Shaping & Anomaly Detection**: `ShardedBufferedAuditSink`, `SamplingAuditSink`, `BurstDeduplicatingAuditSink`, `ResilientAuditSink` (retries, circuit breaker, local disk WAL + replay), `AuditAnomalyEngine`, and `AuditExporter` (NDJSON, formula-safe CSV, CEF:0).
 
 For more details, see the [Documentation Overview](https://github.com/Beskar-Libraries/Beskar.Audit/blob/master/Documentation/README.md).
@@ -245,9 +245,9 @@ For more details, see the [Documentation Overview](https://github.com/Beskar-Lib
 
 `Beskar.Audit` bundles an incremental `netstandard2.0` Roslyn source generator (`Beskar.Audit.Generator`) that shifts serialization, metadata extraction, diffing, and localization to compile time:
 
-* **`[AuditEvent]`**: Generates reflection-free UTF-8 `WritePayloadJson` / `TryReadPayloadJson`, role extraction (`[AuditScope]`, `[AuditActor]`, `[AuditTarget]`, `[AuditSubject]`), typed scope facades (`recorder.ForGuild(...)`), `AuditEventCatalog`, and compile-time diagnostics (`BA0001`–`BA0011`).
+* **`[AuditEvent]`**: Generates reflection-free UTF-8 `WritePayloadJson` / `TryReadPayloadJson`, role extraction (`[AuditScope]`, `[AuditActor]`, `[AuditTarget]`, `[AuditSubject]`), typed scope facades (`recorder.ForGuild(...)`), `AuditEventCatalog`, and compile-time diagnostics (`BA0001`–`BA0012`).
 * **`[AuditDiff]`**: Generates allocation-conscious before/after diffing across scalar properties, nested types, collections, and dictionaries while honoring privacy attributes.
-* **`[AuditTemplate]` & `[AuditLocalizationPack]`**: Generates zero-reflection localized `FormatMessage(language, redactor)` switch tables directly from attributes or assembly localization packs.
+* **`[AuditTemplate]` & `[assembly: AuditEventTemplate]`**: Generates zero-reflection localized `FormatMessage(language, redactor)` switch tables directly from attributes or assembly localization packs.
 
 ---
 
@@ -278,15 +278,15 @@ We provide 10 runnable example projects demonstrating core features, adapters, a
 
 All examples: [**Root Folder**](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples)
 
-- [**Core Showcase**](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples/Beskar.Audit.Example.Core): End-to-end walkthrough of `[AuditEvent]`, `[AuditDiff]`, ambient context, nested operations, GDPR crypto-shredding, hash-chain verification, batch hydration, live streaming, and anomaly detection.
-- [**Multi-Language Localization**](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples/Beskar.Audit.Example.Localization): Compile-time translations via `[AuditTemplate]`, split partial files, assembly `[AuditLocalizationPack]`, BCP-47 fallback, `Accept-Language` resolution, and hydrated UI rendering.
-- [**Entity Framework Core**](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples/Beskar.Audit.Example.EntityFrameworkCore): SQLite walkthrough of `ConfigureBeskarAudit`, `BeskarAuditSaveChangesInterceptor`, transactional hash chains, outbox relay, Master-KEK subject key store, and keyset queries.
+- [**Core Showcase**](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples/Beskar.Audit.Example.Core): End-to-end walkthrough of `[AuditEvent]`, `[AuditDiff]`, ambient context, grouped operations, time-travel, GDPR crypto-shredding, hash-chain verification, batch hydration, anti-nuke anomaly detection, and CEF:0 export.
+- [**Multi-Language Localization**](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples/Beskar.Audit.Example.Localization): Compile-time translations via `[AuditTemplate]`, split partial files, assembly `[assembly: AuditEventTemplate]` packs, BCP-47 fallback, `Accept-Language` resolution, runtime CMS overrides, localized CSV export, and hydrated UI rendering.
+- [**Entity Framework Core**](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples/Beskar.Audit.Example.EntityFrameworkCore): SQLite walkthrough of `ConfigureBeskarAudit`, `BeskarAuditSaveChangesInterceptor`, atomic rollbacks, transactional hash chains, bulk insert, outbox relay, Master-KEK subject key store, signed checkpoints, and retention purging with legal holds.
 - [**PostgreSQL High-Throughput**](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples/Beskar.Audit.Example.PostgreSql): Native binary `COPY` ingestion paired with `ShardedBufferedAuditSink`, monthly range partitioning, `snake_case` columns, signed checkpoints, and a ready-to-run `docker-compose.yml` for PostgreSQL 17.
-- [**MQTT Client & Broker (`Beskar.Mqtt`)**](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples/Beskar.Audit.Example.Mqtt): Embedded `Beskar.Mqtt.Server` wiretap ingestion with HMAC-SHA256 enforcement, source-generated event publishing, buffered NDJSON batches, scope-filtered live streaming, forged-message blocking, and hash-chain verification across the wire.
-- [**Resilience Pipeline**](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples/Beskar.Audit.Example.ResiliencePipeline): Layered `BurstDeduplicatingAuditSink` -> `SamplingAuditSink` -> `BufferedAuditSink` -> `ResilientAuditSink` pipeline demonstrating circuit-breaker disk WAL spillover and recovery replay.
+- [**MQTT Client & Broker (`Beskar.Mqtt`)**](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples/Beskar.Audit.Example.Mqtt): Embedded `Beskar.Mqtt.Server` wiretap ingestion with topic-bound HMAC-SHA256 enforcement, source-generated event publishing, buffered NDJSON batches, scope-filtered live streaming, forged-message blocking, and hash-chain verification across the wire.
+- [**Resilience Pipeline**](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples/Beskar.Audit.Example.ResiliencePipeline): Demonstrates `BurstDeduplicatingAuditSink`, `SamplingAuditSink`, `FilteredAuditSink`, signed `WebhookAuditSink`, and `ResilientAuditSink` circuit-breaker disk WAL spillover and recovery replay.
 - [**Schema Upcasting**](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples/Beskar.Audit.Example.Upcasting): Evolving audit schemas (`v1 -> v2 -> v3`) on read without mutating immutable stored records or breaking SHA-256 hash chains.
-- [**Security Operations & SIEM**](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples/Beskar.Audit.Example.SecurityOps): Tenant isolation, meta-audited reads (`AuditingAuditReader`), real-time `AntiNuke` / `CredentialStuffing` rules, signed webhooks, CEF:0 / CSV exports, and OpenTelemetry metrics.
-- [**Tamper Forensics & Offline Proofs**](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples/Beskar.Audit.Example.TamperForensics): Rotating NDJSON audit segments, ECDSA P-256 checkpoint signing, offline public-key PEM verification, and insider 1-byte tamper detection.
+- [**Security Operations & SIEM**](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples/Beskar.Audit.Example.SecurityOps): Multi-subscriber `AuditLiveStream`, real-time `CredentialStuffing` and privilege-escalation rules, tenant isolation (`ScopedAuditReader`), meta-audited reads (`AuditingAuditReader`), and OpenTelemetry `Meter` & `ActivitySource` tracing.
+- [**Tamper Forensics & Offline Proofs**](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples/Beskar.Audit.Example.TamperForensics): Rotating NDJSON audit segments, ECDSA P-256 checkpoint signing, offline public-key PEM verification, insider disk tamper detection, and formula-safe CSV export.
 - [**Time-Travel State Replay**](https://github.com/Beskar-Libraries/Beskar.Audit/tree/master/Examples/Beskar.Audit.Example.TimeTravel): Reconstructing point-in-time entity state from `[AuditDiff]` chains, comparing historical snapshots, and inspecting single-field histories.
 
 ---
@@ -375,10 +375,10 @@ It pairs compile-time Roslyn source generation with span-first `Beskar.Memory` p
 
 - **Unified Abstractions**: Record typed domain events once and route them seamlessly across in-memory stores, NDJSON files, EF Core, PostgreSQL binary `COPY`, `Beskar.Mqtt`, or signed SIEM webhooks.
 - **Modern .NET 11 Stack**: Built on `Span<T>`, `ReadOnlySpan<T>`, `IBufferWriter<T>`, `Channel<T>`, pooled buffers, and NativeAOT-compatible codecs with zero reflection in hot paths.
-- **Roslyn Incremental Source Generator**: Compile-time serialization, auto-diffing, typed scope facades, and multi-language templates with diagnostics (`BA0001`–`BA0011`).
+- **Roslyn Incremental Source Generator**: Compile-time serialization, auto-diffing, typed scope facades, and multi-language templates with diagnostics (`BA0001`–`BA0012`).
 - **Tamper-Evident & GDPR-Compliant**: Per-scope SHA-256 hash chains, HMAC/ECDSA P-256 signed checkpoints, and AES-256-GCM per-subject crypto-shredding.
 - **Resilient Pipelines**: Lock-free multi-core sharded buffering, trace-consistent sampling, burst coalescing, retries, circuit breaking, and local disk WAL spillover with replay.
-- **Native OpenTelemetry & Metrics**: Built-in `System.Diagnostics.Metrics` (`Beskar.Audit`) and `ActivitySource` spans tracking recorded events, write durations, batch sizes, buffer depths, retries, drops, and anomaly alerts. See [Export & Telemetry](https://github.com/Beskar-Libraries/Beskar.Audit/blob/master/Documentation/Core/Export-And-Telemetry.md).
+- **Native OpenTelemetry & Metrics**: Built-in `System.Diagnostics.Metrics` (`Beskar.Audit`) and `ActivitySource` spans for recorded events, write durations, and anomaly alerts, plus metric helpers for sink batch, buffer, retry, and drop callbacks. See [Export & Telemetry](https://github.com/Beskar-Libraries/Beskar.Audit/blob/master/Documentation/Core/Export-And-Telemetry.md).
 
 ---
 

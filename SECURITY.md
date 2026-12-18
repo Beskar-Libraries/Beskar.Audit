@@ -8,7 +8,7 @@ We are actively trying to provide security updates for newer versions of the pro
 
 We take the security of Beskar.Audit seriously. If you discover a potential security vulnerability, please do not disclose it publicly via GitHub issues. Instead, follow this process:
 
-1. **Private Report:** Send a detailed description of the vulnerability to the maintainer.
+1. **Private Report:** Submit a private vulnerability report via [GitHub Security Advisories](https://github.com/Beskar-Libraries/Beskar.Audit/security/advisories/new).
 2. **Details to Include:**
     * A description of the issue.
     * Potential impact.

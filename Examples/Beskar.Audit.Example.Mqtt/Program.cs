@@ -26,6 +26,7 @@ using Beskar.Mqtt.Protocol.Enums;
 using Beskar.Mqtt.Server;
 using Microsoft.Extensions.DependencyInjection;
 
+// Demo secret only — load from a secret vault or KMS in production.
 const string sharedHmacSecret = "beskar-mqtt-demo-hmac-secret-2026";
 var convention = new AuditMqttTopicConvention("beskar/audit");
 var hasher = Sha256AuditHasher.Instance;
@@ -119,7 +120,7 @@ await dashboardReady.Task.WaitAsync(TimeSpan.FromSeconds(5));
 var siemStore = new InMemoryAuditSink(hasher: hasher);
 var siemAllReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-await using var siemReceiver = await siemCollectorClient.StartAuditReceiverAsync(
+var siemReceiver = await siemCollectorClient.StartAuditReceiverAsync(
    async (record, meta, ct) =>
    {
       await siemStore.WriteAsync(record, ct);
@@ -182,7 +183,7 @@ await buffered.WriteAsync(new AuditRecord
    Category = "telemetry",
    Severity = AuditSeverity.Info,
    ScopeType = "fleet",
-   ScopeId = "beta",
+   ScopeId = "gamma",
    Message = "Batch telemetry #1"
 });
 
@@ -195,7 +196,7 @@ await buffered.WriteAsync(new AuditRecord
    Category = "telemetry",
    Severity = AuditSeverity.Info,
    ScopeType = "fleet",
-   ScopeId = "beta",
+   ScopeId = "gamma",
    Message = "Batch telemetry #2"
 });
 
@@ -224,7 +225,11 @@ var forgedResult = await producerClient.PublishAsync(
       .WithQualityOfService(QualityOfServiceType.AtLeastOnce)
       .Build());
 
-Console.WriteLine($"   Broker PUBACK ReasonCode: {forgedResult.Success.ReasonCode} (forged event blocked)");
+var forgedStatus = forgedResult.Failed
+   ? $"transport error ({forgedResult.Error.Detail})"
+   : $"{forgedResult.Success.ReasonCode} (blocked={forgedResult.Success.ReasonCode == PubAckReasonCode.NotAuthorized})";
+
+Console.WriteLine($"   Broker PUBACK: {forgedStatus}");
 
 Console.WriteLine();
 Console.WriteLine("5) Verifying SHA-256 hash chain on central broker store...");
@@ -235,6 +240,7 @@ Console.WriteLine($"   SIEM collector total records: {siemStore.Count}");
 Console.WriteLine($"   Dashboard fleet:alpha count : {alphaEvents.Count}");
 Console.WriteLine($"   fleet:alpha chain valid     : {verification.IsValid} ({verification.VerifiedCount} records, head={verification.HeadHash.Value[..12]}...)");
 
+await siemReceiver.DisposeAsync();
 await producerClient.DisconnectAsync(new DisconnectOptions());
 await dashboardClient.DisconnectAsync(new DisconnectOptions());
 await siemCollectorClient.DisconnectAsync(new DisconnectOptions());

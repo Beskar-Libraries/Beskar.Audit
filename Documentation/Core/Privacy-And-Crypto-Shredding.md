@@ -18,18 +18,18 @@ public readonly partial record struct UserInviteEvent(
 
 ## GDPR Crypto-Shredding (`[AuditPersonalData]`)
 
-Immutable hash-chained audit logs cannot be edited or deleted per user without breaking chain integrity. Crypto-shredding solves this by encrypting `[AuditPersonalData]` fields with a per-subject 256-bit AES-256-GCM key (`enc:v1:<subjectId>:<base64(nonce|tag|ciphertext)>`) authenticated with AAD `subjectId|propertyName`.
+Immutable hash-chained audit logs cannot be edited or deleted per user without breaking chain integrity. Crypto-shredding solves this by encrypting `[AuditPersonalData]` fields with a per-subject 256-bit AES-256-GCM key (`enc:v1:<subjectId>:<base64(nonce|tag|ciphertext)>`) authenticated with length-prefixed AAD covering `subjectId` and `propertyName`.
 
 ```csharp
 services.AddBeskarAudit()
    .AddInMemorySink(registerAsReader: true)
-   .UseCryptoShredding(); // or pair with .AddEfCoreSubjectKeyStore<AppDbContext>(masterKek32)
+   .UseCryptoShredding(); // ephemeral InMemoryAuditSubjectKeyStore; in production pair with .AddEfCoreSubjectKeyStore<AppDbContext>(masterKek32)
 ```
 
-- **Read as regular user** (no protector): fields show `[PERSONAL_DATA]`.
-- **Read as authorized auditor** (`protector` supplied): `record.TryReadPayload<T>(out var ev, protector: protector)` decrypts plaintext.
+- **Read as regular user** (no protector): `AuditEventCatalog.FormatRecord(...)` and `AuditTimeTravel` mask encrypted values as `[PERSONAL_DATA]`; calling raw `record.TryReadPayload<T>(out var ev, protector: null)` leaves the stored `"enc:v1:..."` envelope intact on string properties.
+- **Read as authorized auditor** (`protector` supplied): `record.TryReadPayload<T>(out var ev, protector: protector)` decrypts plaintext (including non-string `[AuditPersonalData]` types).
 - **Right to be forgotten**: `keyStore.ShredSubject("user-42")` zeroes and permanently deletes the subject's DEK and tombstones the subject (`GetOrCreateKey` fails closed afterwards).
 - Every historical record for `"user-42"` now decrypts to `[ERASED]` while the hash chain and signed checkpoints remain 100% valid.
-- If no `IAuditPersonalDataProtector` is configured, `[AuditPersonalData]` fails closed and redacts to `"***"`.
+- If no `IAuditPersonalDataProtector` is configured, `[AuditPersonalData]` fails closed and redacts to `"***"`. Note that `UseCryptoShredding()` alone uses an ephemeral `InMemoryAuditSubjectKeyStore` (restarting the process loses DEKs); configure `AddEfCoreSubjectKeyStore<TContext>(masterKek32)` or a durable `IAuditSubjectKeyStore` in production.
 
 See [Beskar.Audit.Example.Core](../../Examples/Beskar.Audit.Example.Core/Program.cs) and [Entity Framework Core](../Adapters/EntityFrameworkCore.md).
