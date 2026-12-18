@@ -1,0 +1,31 @@
+using Beskar.Audit.Generator.Helpers.Memory;
+
+namespace Beskar.Audit.Generator.Models;
+
+internal sealed record AuditTypeKindSpec(
+   AuditPropertyTypeKind Kind,
+   bool IsNullableValue,
+   bool IsReferenceType,
+   string UnderlyingFqn,
+   AuditTypeKindSpec? ElementKind,
+   string? ElementTypeFqn,
+   SequenceArray<AuditPropertySpec> NestedProperties,
+   bool NestedHasPositionalConstructor,
+   SequenceArray<string> NestedConstructorParameterNames)
+{
+   public static AuditTypeKindSpec Simple(
+      AuditPropertyTypeKind kind,
+      bool isNullableValue,
+      bool isReferenceType,
+      string underlyingFqn)
+      => new(
+         kind,
+         isNullableValue,
+         isReferenceType,
+         underlyingFqn,
+         ElementKind: null,
+         ElementTypeFqn: null,
+         NestedProperties: [],
+         NestedHasPositionalConstructor: false,
+         NestedConstructorParameterNames: []);
+}
