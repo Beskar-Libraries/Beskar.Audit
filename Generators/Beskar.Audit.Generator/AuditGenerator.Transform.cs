@@ -1,0 +1,1059 @@
+using System.Collections.Immutable;
+using System.Globalization;
+using Beskar.Audit.Generator.Helpers.Diagnostics;
+using Beskar.Audit.Generator.Helpers.Memory;
+using Beskar.Audit.Generator.Models;
+using Beskar.Audit.Generator.Rendering;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+
+namespace Beskar.Audit.Generator;
+
+public sealed partial class AuditGenerator
+{
+   private static readonly SymbolDisplayFormat NullableFullyQualifiedFormat =
+      SymbolDisplayFormat.FullyQualifiedFormat.AddMiscellaneousOptions(
+         SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier);
+
+   private static readonly string[] SensitiveNameTokens =
+   [
+      "password", "passwd", "secret", "apikey", "api_key", "accesstoken", "refreshtoken",
+      "authtoken", "bearertoken", "privatekey", "clientsecret", "connectionstring",
+      "email", "phone", "mobile", "ssn", "socialsecurity", "taxid",
+      "creditcard", "cardnumber", "cvv", "iban", "bankaccount",
+      "ipaddress", "clientip", "actorip", "remoteip", "streetaddress", "homeaddress"
+   ];
+
+   private static AuditAssemblyLocalizationSpec TransformAssemblyLocalization(
+      Compilation compilation,
+      CancellationToken ct)
+   {
+      ct.ThrowIfCancellationRequested();
+
+      var defaultLanguage = "en";
+      var strict = false;
+      var declaredLanguages = new List<string>();
+      var assemblyTemplates = new List<AuditAssemblyTemplateSpec>();
+      var attributes = compilation.Assembly.GetAttributes();
+
+      for (var i = 0; i < attributes.Length; i++)
+      {
+         ct.ThrowIfCancellationRequested();
+
+         var attribute = attributes[i];
+
+         if (IsAuditAttribute(attribute, AuditSupportedLanguagesAttributeName))
+         {
+            if (attribute.ConstructorArguments.Length > 0
+               && attribute.ConstructorArguments[0].Kind == TypedConstantKind.Array)
+            {
+               var values = attribute.ConstructorArguments[0].Values;
+
+               for (var j = 0; j < values.Length; j++)
+               {
+                  if (values[j].Value is string rawLanguage)
+                  {
+                     var normalized = AuditCodeFormattingHelper.NormalizeLanguageTag(rawLanguage);
+
+                     if (normalized.Length > 0 && !declaredLanguages.Contains(normalized, StringComparer.Ordinal))
+                     {
+                        declaredLanguages.Add(normalized);
+                     }
+                  }
+               }
+            }
+
+            var named = attribute.NamedArguments;
+
+            for (var j = 0; j < named.Length; j++)
+            {
+               var argument = named[j];
+
+               if (argument.Key == "DefaultLanguage"
+                  && argument.Value.Value is string rawDefault
+                  && !string.IsNullOrWhiteSpace(rawDefault))
+               {
+                  defaultLanguage = AuditCodeFormattingHelper.NormalizeLanguageTag(rawDefault);
+               }
+               else if (argument.Key == "Strict" && argument.Value.Value is bool strictValue)
+               {
+                  strict = strictValue;
+               }
+            }
+         }
+         else if (IsAuditAttribute(attribute, AuditEventTemplateAttributeName))
+         {
+            if (attribute.ConstructorArguments.Length >= 3
+               && attribute.ConstructorArguments[0].Value is INamedTypeSymbol targetType
+               && attribute.ConstructorArguments[1].Value is string rawLang
+               && attribute.ConstructorArguments[2].Value is string template)
+            {
+               var normalized = AuditCodeFormattingHelper.NormalizeLanguageTag(rawLang);
+
+               if (normalized.Length == 0)
+               {
+                  continue;
+               }
+
+               var fqn = targetType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+               var attrLocation = attribute.ApplicationSyntaxReference?.GetSyntax(ct).GetLocation();
+
+               assemblyTemplates.Add(new AuditAssemblyTemplateSpec(
+                  fqn,
+                  normalized,
+                  template,
+                  LocationSpec.FromLocation(attrLocation)));
+            }
+         }
+      }
+
+      return new AuditAssemblyLocalizationSpec(
+         defaultLanguage,
+         strict,
+         new SequenceArray<string>(declaredLanguages.ToArray()),
+         new SequenceArray<AuditAssemblyTemplateSpec>(assemblyTemplates.ToArray()));
+   }
+
+   private static MaybeSpec<AuditEventSpec> TransformEvent(
+      GeneratorAttributeSyntaxContext context,
+      CancellationToken ct)
+   {
+      ct.ThrowIfCancellationRequested();
+
+      if (context.TargetSymbol is not INamedTypeSymbol typeSymbol)
+      {
+         return DiagnosticBuilder<AuditEventSpec>.CreateEmpty();
+      }
+
+      var eventAttribute = FindAttribute(context.Attributes, AuditEventAttributeName);
+
+      if (eventAttribute is null)
+      {
+         return DiagnosticBuilder<AuditEventSpec>.CreateEmpty();
+      }
+
+      using var builder = DiagnosticBuilder<AuditEventSpec>.Create(8);
+
+      var typeLocation = typeSymbol.Locations.Length > 0 ? typeSymbol.Locations[0] : Location.None;
+      var hasBlockingError = false;
+
+      if (!IsDeclaredPartial(typeSymbol))
+      {
+         builder.Add(AuditEventMustBePartialId, typeLocation, typeSymbol.Name);
+         hasBlockingError = true;
+      }
+
+      var rawCode = eventAttribute.ConstructorArguments.Length > 0
+         ? eventAttribute.ConstructorArguments[0].Value as string
+         : null;
+
+      if (string.IsNullOrWhiteSpace(rawCode))
+      {
+         builder.Add(EmptyEventCodeId, typeLocation, typeSymbol.Name);
+         hasBlockingError = true;
+      }
+
+      ValidateRoleUniqueness(builder, typeSymbol, AuditScopeAttributeName, "AuditScope");
+      ValidateRoleUniqueness(builder, typeSymbol, AuditActorAttributeName, "AuditActor");
+      ValidateRoleUniqueness(builder, typeSymbol, AuditTargetAttributeName, "AuditTarget");
+      ValidateRoleUniqueness(builder, typeSymbol, AuditSubjectAttributeName, "AuditSubject");
+      ValidateConflictingProtections(builder, typeSymbol);
+      ValidateSensitiveProperties(builder, typeSymbol, depth: 0);
+
+      if (hasBlockingError)
+      {
+         return builder.Build();
+      }
+
+      ct.ThrowIfCancellationRequested();
+
+      var code = rawCode!;
+      var version = 1;
+      string? category = null;
+      byte severity = 1;
+      string? template = null;
+      string? defaultScopeType = null;
+      string? defaultLanguage = null;
+
+      var namedArguments = eventAttribute.NamedArguments;
+
+      for (var i = 0; i < namedArguments.Length; i++)
+      {
+         var kv = namedArguments[i];
+
+         switch (kv.Key)
+         {
+            case "Version" when kv.Value.Value is int v:
+               version = v;
+               break;
+            case "Category" when kv.Value.Value is string s:
+               category = s;
+               break;
+            case "Severity" when kv.Value.Value is byte b:
+               severity = b;
+               break;
+            case "Severity" when kv.Value.Value is int si:
+               severity = (byte)si;
+               break;
+            case "Template" when kv.Value.Value is string t:
+               template = t;
+               break;
+            case "ScopeType" when kv.Value.Value is string st:
+               defaultScopeType = st;
+               break;
+            case "DefaultLanguage" when kv.Value.Value is string dl && !string.IsNullOrWhiteSpace(dl):
+               defaultLanguage = AuditCodeFormattingHelper.NormalizeLanguageTag(dl);
+               break;
+         }
+      }
+
+      if (string.IsNullOrWhiteSpace(category))
+      {
+         var dot = code.IndexOf('.');
+         category = dot > 0 ? code.Substring(0, dot) : code;
+      }
+
+      var typeTemplates = ExtractTypeTemplates(typeSymbol, ct);
+      var properties = ExtractProperties(typeSymbol, depth: 0, out var hasPositionalCtor, out var ctorParamNames);
+      var ctorParams = ExtractConstructorParameters(typeSymbol, properties);
+      var isPublic = IsTypeEffectivelyPublic(typeSymbol) && AllParameterTypesPublic(ctorParams);
+
+      var spec = new AuditEventSpec(
+         BuildTypeHeader(typeSymbol),
+         typeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
+         code,
+         version,
+         category!,
+         severity,
+         template,
+         defaultLanguage,
+         defaultScopeType,
+         hasPositionalCtor,
+         ctorParamNames,
+         ctorParams,
+         isPublic,
+         typeTemplates,
+         properties,
+         LocationSpec.FromLocation(typeLocation));
+
+      return builder.Build(spec);
+   }
+
+   private static MaybeSpec<AuditDiffSpec> TransformDiff(
+      GeneratorAttributeSyntaxContext context,
+      CancellationToken ct)
+   {
+      ct.ThrowIfCancellationRequested();
+
+      if (context.TargetSymbol is not INamedTypeSymbol typeSymbol)
+      {
+         return DiagnosticBuilder<AuditDiffSpec>.CreateEmpty();
+      }
+
+      var diffAttribute = FindAttribute(context.Attributes, AuditDiffAttributeName);
+
+      if (diffAttribute is null)
+      {
+         return DiagnosticBuilder<AuditDiffSpec>.CreateEmpty();
+      }
+
+      using var builder = DiagnosticBuilder<AuditDiffSpec>.Create(4);
+
+      var typeLocation = typeSymbol.Locations.Length > 0 ? typeSymbol.Locations[0] : Location.None;
+      var hasBlockingError = false;
+
+      if (!IsDeclaredPartial(typeSymbol))
+      {
+         builder.Add(AuditDiffMustBePartialId, typeLocation, typeSymbol.Name);
+         hasBlockingError = true;
+      }
+
+      var rawCode = diffAttribute.ConstructorArguments.Length > 0
+         ? diffAttribute.ConstructorArguments[0].Value as string
+         : null;
+
+      if (string.IsNullOrWhiteSpace(rawCode))
+      {
+         builder.Add(EmptyEventCodeId, typeLocation, typeSymbol.Name);
+         hasBlockingError = true;
+      }
+
+      ValidateConflictingProtections(builder, typeSymbol);
+      ValidateSensitiveProperties(builder, typeSymbol, depth: 0);
+
+      if (hasBlockingError)
+      {
+         return builder.Build();
+      }
+
+      ct.ThrowIfCancellationRequested();
+
+      var code = rawCode!;
+      var version = 1;
+      string? category = null;
+      byte severity = 1;
+      string? defaultScopeType = null;
+
+      var namedArguments = diffAttribute.NamedArguments;
+
+      for (var i = 0; i < namedArguments.Length; i++)
+      {
+         var kv = namedArguments[i];
+
+         switch (kv.Key)
+         {
+            case "Version" when kv.Value.Value is int v:
+               version = v;
+               break;
+            case "Category" when kv.Value.Value is string s:
+               category = s;
+               break;
+            case "Severity" when kv.Value.Value is byte b:
+               severity = b;
+               break;
+            case "Severity" when kv.Value.Value is int si:
+               severity = (byte)si;
+               break;
+            case "ScopeType" when kv.Value.Value is string st:
+               defaultScopeType = st;
+               break;
+         }
+      }
+
+      if (string.IsNullOrWhiteSpace(category))
+      {
+         var dot = code.IndexOf('.');
+         category = dot > 0 ? code.Substring(0, dot) : code;
+      }
+
+      var properties = ExtractProperties(typeSymbol, depth: 0, out _, out _);
+
+      var spec = new AuditDiffSpec(
+         BuildTypeHeader(typeSymbol),
+         code,
+         version,
+         category!,
+         severity,
+         defaultScopeType,
+         properties,
+         LocationSpec.FromLocation(typeLocation));
+
+      return builder.Build(spec);
+   }
+
+   private static SequenceArray<AuditLocalizedTemplateSpec> ExtractTypeTemplates(
+      INamedTypeSymbol typeSymbol,
+      CancellationToken ct)
+   {
+      var templates = new List<AuditLocalizedTemplateSpec>();
+      var attributes = typeSymbol.GetAttributes();
+
+      for (var i = 0; i < attributes.Length; i++)
+      {
+         var attribute = attributes[i];
+
+         if (!IsAuditAttribute(attribute, AuditTemplateAttributeName))
+         {
+            continue;
+         }
+
+         if (attribute.ConstructorArguments.Length < 2
+            || attribute.ConstructorArguments[0].Value is not string rawLang
+            || attribute.ConstructorArguments[1].Value is not string template)
+         {
+            continue;
+         }
+
+         var normalized = AuditCodeFormattingHelper.NormalizeLanguageTag(rawLang);
+
+         if (normalized.Length == 0)
+         {
+            continue;
+         }
+
+         var attrLocation = attribute.ApplicationSyntaxReference?.GetSyntax(ct).GetLocation();
+
+         templates.Add(new AuditLocalizedTemplateSpec(
+            normalized,
+            template,
+            LocationSpec.FromLocation(attrLocation)));
+      }
+
+      return new SequenceArray<AuditLocalizedTemplateSpec>(templates.ToArray());
+   }
+
+   private static SequenceArray<AuditPropertySpec> ExtractProperties(
+      INamedTypeSymbol typeSymbol,
+      int depth,
+      out bool hasPositionalConstructor,
+      out SequenceArray<string> constructorParameterNames)
+   {
+      var primaryCtor = FindPrimaryConstructor(typeSymbol);
+      hasPositionalConstructor = primaryCtor is { Parameters.Length: > 0 };
+
+      if (primaryCtor is { Parameters.Length: > 0 })
+      {
+         var paramNames = new string[primaryCtor.Parameters.Length];
+
+         for (var i = 0; i < paramNames.Length; i++)
+         {
+            paramNames[i] = primaryCtor.Parameters[i].Name;
+         }
+
+         constructorParameterNames = new SequenceArray<string>(paramNames);
+      }
+      else
+      {
+         constructorParameterNames = [];
+      }
+
+      var properties = new List<AuditPropertySpec>();
+      var members = typeSymbol.GetMembers();
+
+      for (var i = 0; i < members.Length; i++)
+      {
+         if (members[i] is not IPropertySymbol prop)
+         {
+            continue;
+         }
+
+         if (prop.IsStatic || prop.IsIndexer || prop.GetMethod is null || prop.Name == "EqualityContract")
+         {
+            continue;
+         }
+
+         var isIgnored = HasMemberAttribute(prop, primaryCtor, AuditIgnoreAttributeName);
+         var scopeAttr = FindMemberAttribute(prop, primaryCtor, AuditScopeAttributeName);
+         var isScope = scopeAttr is not null;
+         var explicitScopeType = isScope
+            && scopeAttr!.ConstructorArguments.Length > 0
+            && scopeAttr.ConstructorArguments[0].Value is string scopeTypeValue
+            ? scopeTypeValue
+            : null;
+
+         var isActor = HasMemberAttribute(prop, primaryCtor, AuditActorAttributeName);
+         var isTarget = HasMemberAttribute(prop, primaryCtor, AuditTargetAttributeName);
+         var isSubject = HasMemberAttribute(prop, primaryCtor, AuditSubjectAttributeName);
+
+         var entityAttr = FindMemberAttribute(prop, primaryCtor, AuditEntityAttributeName);
+         var entityType = entityAttr is not null
+            && entityAttr.ConstructorArguments.Length > 0
+            && entityAttr.ConstructorArguments[0].Value is string rawEntityType
+            && !string.IsNullOrWhiteSpace(rawEntityType)
+            ? rawEntityType
+            : null;
+
+         var redactAttr = FindMemberAttribute(prop, primaryCtor, AuditRedactAttributeName);
+         var isRedacted = redactAttr is not null;
+         byte redactMode = 0;
+         var redactMask = "***";
+
+         if (redactAttr is not null)
+         {
+            if (redactAttr.ConstructorArguments.Length > 0)
+            {
+               if (redactAttr.ConstructorArguments[0].Value is byte byteMode)
+               {
+                  redactMode = byteMode;
+               }
+               else if (redactAttr.ConstructorArguments[0].Value is int intMode)
+               {
+                  redactMode = (byte)intMode;
+               }
+            }
+
+            var redactNamed = redactAttr.NamedArguments;
+
+            for (var j = 0; j < redactNamed.Length; j++)
+            {
+               if (redactNamed[j].Key == "Mask" && redactNamed[j].Value.Value is string mask)
+               {
+                  redactMask = mask;
+               }
+            }
+         }
+
+         var isHashed = HasMemberAttribute(prop, primaryCtor, AuditHashAttributeName);
+         var isPersonalData = HasMemberAttribute(prop, primaryCtor, AuditPersonalDataAttributeName);
+         var hasSetter = prop.SetMethod is not null
+            && prop.SetMethod.DeclaredAccessibility is Accessibility.Public or Accessibility.Internal;
+
+         var propNameAttr = FindMemberAttribute(prop, primaryCtor, AuditPropertyNameAttributeName);
+         var explicitJsonName = propNameAttr is not null
+            && propNameAttr.ConstructorArguments.Length > 0
+            && propNameAttr.ConstructorArguments[0].Value is string customName
+            && !string.IsNullOrWhiteSpace(customName)
+            ? customName
+            : null;
+
+         var jsonName = explicitJsonName ?? AuditCodeFormattingHelper.ToCamelCase(prop.Name);
+         var typeKind = ClassifyType(prop.Type, depth);
+
+         properties.Add(new AuditPropertySpec(
+            prop.Name,
+            jsonName,
+            prop.Type.ToDisplayString(NullableFullyQualifiedFormat),
+            typeKind,
+            isIgnored,
+            isScope,
+            explicitScopeType,
+            isActor,
+            isTarget,
+            isSubject,
+            entityType,
+            isRedacted,
+            redactMode,
+            redactMask,
+            isHashed,
+            isPersonalData,
+            hasSetter));
+      }
+
+      return new SequenceArray<AuditPropertySpec>(properties.ToArray());
+   }
+
+   private static AuditTypeKindSpec ClassifyType(ITypeSymbol type, int depth)
+   {
+      var isNullableValue = type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T };
+      var underlying = isNullableValue ? ((INamedTypeSymbol)type).TypeArguments[0] : type;
+      var isReferenceType = !type.IsValueType;
+      var underlyingFqn = underlying.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+
+      switch (underlying.SpecialType)
+      {
+         case SpecialType.System_String:
+            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.String, isNullableValue, isReferenceType, underlyingFqn);
+         case SpecialType.System_Boolean:
+            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.Bool, isNullableValue, isReferenceType, underlyingFqn);
+         case SpecialType.System_Int32:
+            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.Int32, isNullableValue, isReferenceType, underlyingFqn);
+         case SpecialType.System_Int64:
+            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.Int64, isNullableValue, isReferenceType, underlyingFqn);
+         case SpecialType.System_Int16:
+            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.Int16, isNullableValue, isReferenceType, underlyingFqn);
+         case SpecialType.System_Byte:
+            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.Byte, isNullableValue, isReferenceType, underlyingFqn);
+         case SpecialType.System_UInt32:
+            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.UInt32, isNullableValue, isReferenceType, underlyingFqn);
+         case SpecialType.System_UInt64:
+            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.UInt64, isNullableValue, isReferenceType, underlyingFqn);
+         case SpecialType.System_Double:
+            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.Double, isNullableValue, isReferenceType, underlyingFqn);
+         case SpecialType.System_Single:
+            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.Float, isNullableValue, isReferenceType, underlyingFqn);
+         case SpecialType.System_Decimal:
+            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.Decimal, isNullableValue, isReferenceType, underlyingFqn);
+         case SpecialType.System_DateTime:
+            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.DateTime, isNullableValue, isReferenceType, underlyingFqn);
+      }
+
+      var metadataName = underlying.ToDisplayString();
+
+      switch (metadataName)
+      {
+         case "System.Guid":
+            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.Guid, isNullableValue, isReferenceType, underlyingFqn);
+         case "System.DateTimeOffset":
+            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.DateTimeOffset, isNullableValue, isReferenceType, underlyingFqn);
+         case "System.TimeSpan":
+            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.TimeSpan, isNullableValue, isReferenceType, underlyingFqn);
+         case "System.DateOnly":
+            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.DateOnly, isNullableValue, isReferenceType, underlyingFqn);
+         case "System.TimeOnly":
+            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.TimeOnly, isNullableValue, isReferenceType, underlyingFqn);
+      }
+
+      if (underlying.TypeKind == TypeKind.Enum)
+      {
+         return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.Enum, isNullableValue, isReferenceType, underlyingFqn);
+      }
+
+      if (underlying is IArrayTypeSymbol arraySymbol && depth < 3)
+      {
+         var elementKind = ClassifyType(arraySymbol.ElementType, depth + 1);
+
+         return new AuditTypeKindSpec(
+            AuditPropertyTypeKind.Array,
+            isNullableValue,
+            isReferenceType,
+            underlyingFqn,
+            elementKind,
+            arraySymbol.ElementType.ToDisplayString(NullableFullyQualifiedFormat),
+            NestedProperties: [],
+            NestedHasPositionalConstructor: false,
+            NestedConstructorParameterNames: []);
+      }
+
+      if (underlying is INamedTypeSymbol genericSymbol && genericSymbol.IsGenericType && depth < 3)
+      {
+         var originalName = genericSymbol.OriginalDefinition.ToDisplayString();
+
+         if (originalName is "System.Collections.Generic.List<T>"
+            or "System.Collections.Generic.IReadOnlyList<T>"
+            or "System.Collections.Generic.IList<T>"
+            or "System.Collections.Generic.ICollection<T>"
+            or "System.Collections.Generic.IReadOnlyCollection<T>"
+            or "System.Collections.Generic.IEnumerable<T>"
+            or "System.Collections.Generic.HashSet<T>")
+         {
+            var elementType = genericSymbol.TypeArguments[0];
+            var elementKind = ClassifyType(elementType, depth + 1);
+            var collectionKind = originalName == "System.Collections.Generic.HashSet<T>"
+               ? AuditPropertyTypeKind.HashSet
+               : AuditPropertyTypeKind.List;
+
+            return new AuditTypeKindSpec(
+               collectionKind,
+               isNullableValue,
+               isReferenceType,
+               underlyingFqn,
+               elementKind,
+               elementType.ToDisplayString(NullableFullyQualifiedFormat),
+               NestedProperties: [],
+               NestedHasPositionalConstructor: false,
+               NestedConstructorParameterNames: []);
+         }
+
+         if ((originalName is "System.Collections.Generic.Dictionary<TKey, TValue>"
+               or "System.Collections.Generic.IDictionary<TKey, TValue>"
+               or "System.Collections.Generic.IReadOnlyDictionary<TKey, TValue>")
+            && genericSymbol.TypeArguments[0].SpecialType == SpecialType.System_String)
+         {
+            var valueType = genericSymbol.TypeArguments[1];
+            var valueKind = ClassifyType(valueType, depth + 1);
+
+            return new AuditTypeKindSpec(
+               AuditPropertyTypeKind.StringDictionary,
+               isNullableValue,
+               isReferenceType,
+               underlyingFqn,
+               valueKind,
+               valueType.ToDisplayString(NullableFullyQualifiedFormat),
+               NestedProperties: [],
+               NestedHasPositionalConstructor: false,
+               NestedConstructorParameterNames: []);
+         }
+      }
+
+      var interfaces = underlying.AllInterfaces;
+
+      for (var i = 0; i < interfaces.Length; i++)
+      {
+         var iface = interfaces[i];
+
+         if (iface.Name == "IParsable"
+            && iface.ContainingNamespace?.ToDisplayString() == "System"
+            && iface.TypeArguments.Length == 1
+            && SymbolEqualityComparer.Default.Equals(iface.TypeArguments[0], underlying))
+         {
+            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.ParsableString, isNullableValue, isReferenceType, underlyingFqn);
+         }
+      }
+
+      if (underlying is INamedTypeSymbol nestedSymbol
+         && depth < 3
+         && nestedSymbol.TypeKind is TypeKind.Class or TypeKind.Struct
+         && !nestedSymbol.ContainingNamespace.ToDisplayString().StartsWith("System", StringComparison.Ordinal))
+      {
+         var nestedProps = ExtractProperties(nestedSymbol, depth + 1, out var hasPos, out var ctorNames);
+
+         if (nestedProps.Length > 0)
+         {
+            return new AuditTypeKindSpec(
+               AuditPropertyTypeKind.NestedObject,
+               isNullableValue,
+               isReferenceType,
+               underlyingFqn,
+               ElementKind: null,
+               ElementTypeFqn: null,
+               nestedProps,
+               hasPos,
+               ctorNames);
+         }
+      }
+
+      return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.OtherToString, isNullableValue, isReferenceType, underlyingFqn);
+   }
+
+   private static SequenceArray<AuditConstructorParameterSpec> ExtractConstructorParameters(
+      INamedTypeSymbol typeSymbol,
+      SequenceArray<AuditPropertySpec> properties)
+   {
+      var primaryCtor = FindPrimaryConstructor(typeSymbol);
+
+      if (primaryCtor is null || primaryCtor.Parameters.Length == 0)
+      {
+         return [];
+      }
+
+      var props = properties.Array;
+      var parameters = primaryCtor.Parameters;
+      var specs = new AuditConstructorParameterSpec[parameters.Length];
+
+      for (var i = 0; i < parameters.Length; i++)
+      {
+         var parameter = parameters[i];
+         var isScopeParam = false;
+
+         for (var j = 0; j < props.Length; j++)
+         {
+            if (string.Equals(props[j].Name, parameter.Name, StringComparison.OrdinalIgnoreCase))
+            {
+               isScopeParam = props[j].IsScope;
+               break;
+            }
+         }
+
+         specs[i] = new AuditConstructorParameterSpec(
+            parameter.Name,
+            parameter.Type.ToDisplayString(NullableFullyQualifiedFormat),
+            parameter.Type.Name,
+            parameter.HasExplicitDefaultValue,
+            parameter.HasExplicitDefaultValue ? FormatDefaultLiteral(parameter) : null,
+            isScopeParam,
+            IsTypeEffectivelyPublic(parameter.Type));
+      }
+
+      return new SequenceArray<AuditConstructorParameterSpec>(specs);
+   }
+
+   private static void ValidateRoleUniqueness<TSpec>(
+      DiagnosticBuilder<TSpec> builder,
+      INamedTypeSymbol typeSymbol,
+      string attributeName,
+      string shortName)
+      where TSpec : new()
+   {
+      var primaryCtor = FindPrimaryConstructor(typeSymbol);
+      var members = typeSymbol.GetMembers();
+      var count = 0;
+      Location? secondLocation = null;
+
+      for (var i = 0; i < members.Length; i++)
+      {
+         if (members[i] is not IPropertySymbol prop || prop.IsStatic || prop.IsIndexer || prop.GetMethod is null)
+         {
+            continue;
+         }
+
+         if (HasMemberAttribute(prop, primaryCtor, attributeName))
+         {
+            count++;
+
+            if (count == 2)
+            {
+               secondLocation = prop.Locations.Length > 0 ? prop.Locations[0] : null;
+            }
+         }
+      }
+
+      if (count > 1)
+      {
+         var fallback = typeSymbol.Locations.Length > 0 ? typeSymbol.Locations[0] : Location.None;
+         builder.Add(MultipleRoleMarkersId, secondLocation ?? fallback, typeSymbol.Name, shortName);
+      }
+   }
+
+   private static void ValidateConflictingProtections<TSpec>(
+      DiagnosticBuilder<TSpec> builder,
+      INamedTypeSymbol typeSymbol)
+      where TSpec : new()
+   {
+      var primaryCtor = FindPrimaryConstructor(typeSymbol);
+      var members = typeSymbol.GetMembers();
+      var fallback = typeSymbol.Locations.Length > 0 ? typeSymbol.Locations[0] : Location.None;
+
+      for (var i = 0; i < members.Length; i++)
+      {
+         if (members[i] is not IPropertySymbol prop || prop.IsStatic || prop.IsIndexer || prop.GetMethod is null)
+         {
+            continue;
+         }
+
+         var count = 0;
+
+         if (HasMemberAttribute(prop, primaryCtor, AuditRedactAttributeName)) count++;
+         if (HasMemberAttribute(prop, primaryCtor, AuditHashAttributeName)) count++;
+         if (HasMemberAttribute(prop, primaryCtor, AuditPersonalDataAttributeName)) count++;
+
+         if (count > 1)
+         {
+            var location = prop.Locations.Length > 0 ? prop.Locations[0] : fallback;
+            builder.Add(ConflictingProtectionAttributesId, location, prop.Name, typeSymbol.Name);
+         }
+      }
+   }
+
+   private static void ValidateSensitiveProperties<TSpec>(
+      DiagnosticBuilder<TSpec> builder,
+      INamedTypeSymbol typeSymbol,
+      int depth)
+      where TSpec : new()
+   {
+      if (depth > 2)
+      {
+         return;
+      }
+
+      var primaryCtor = FindPrimaryConstructor(typeSymbol);
+      var members = typeSymbol.GetMembers();
+      var fallback = typeSymbol.Locations.Length > 0 ? typeSymbol.Locations[0] : Location.None;
+
+      for (var i = 0; i < members.Length; i++)
+      {
+         if (members[i] is not IPropertySymbol prop
+            || prop.IsStatic
+            || prop.IsIndexer
+            || prop.GetMethod is null
+            || prop.Name == "EqualityContract")
+         {
+            continue;
+         }
+
+         var isProtected =
+            HasMemberAttribute(prop, primaryCtor, AuditRedactAttributeName)
+            || HasMemberAttribute(prop, primaryCtor, AuditHashAttributeName)
+            || HasMemberAttribute(prop, primaryCtor, AuditPersonalDataAttributeName)
+            || HasMemberAttribute(prop, primaryCtor, AuditIgnoreAttributeName)
+            || HasMemberAttribute(prop, primaryCtor, AuditAllowPlaintextAttributeName);
+
+         if (isProtected)
+         {
+            continue;
+         }
+
+         var propType = prop.Type;
+         var isStringOrIp = propType.SpecialType == SpecialType.System_String
+            || propType.ToDisplayString() == "System.Net.IPAddress";
+
+         if (isStringOrIp)
+         {
+            var token = MatchSensitiveToken(prop.Name);
+
+            if (token is not null)
+            {
+               var location = prop.Locations.Length > 0 ? prop.Locations[0] : fallback;
+               builder.Add(UnprotectedSensitivePropertyId, location, prop.Name, typeSymbol.Name, token);
+            }
+         }
+         else if (propType is INamedTypeSymbol nested
+            && nested.TypeKind is TypeKind.Class or TypeKind.Struct
+            && !nested.ContainingNamespace.ToDisplayString().StartsWith("System", StringComparison.Ordinal))
+         {
+            ValidateSensitiveProperties(builder, nested, depth + 1);
+         }
+      }
+   }
+
+   private static string? MatchSensitiveToken(string propertyName)
+   {
+      var lower = propertyName.ToLowerInvariant();
+
+      for (var i = 0; i < SensitiveNameTokens.Length; i++)
+      {
+         if (lower.Contains(SensitiveNameTokens[i]))
+         {
+            return SensitiveNameTokens[i];
+         }
+      }
+
+      return null;
+   }
+
+   private static IMethodSymbol? FindPrimaryConstructor(INamedTypeSymbol typeSymbol)
+   {
+      var constructors = typeSymbol.InstanceConstructors;
+
+      for (var i = 0; i < constructors.Length; i++)
+      {
+         var ctor = constructors[i];
+
+         if (ctor.IsImplicitlyDeclared)
+         {
+            continue;
+         }
+
+         var refs = ctor.DeclaringSyntaxReferences;
+
+         for (var j = 0; j < refs.Length; j++)
+         {
+            if (refs[j].GetSyntax() is TypeDeclarationSyntax)
+            {
+               return ctor;
+            }
+         }
+      }
+
+      for (var i = 0; i < constructors.Length; i++)
+      {
+         var ctor = constructors[i];
+
+         if (ctor.Parameters.Length > 0 && !ctor.IsImplicitlyDeclared)
+         {
+            return ctor;
+         }
+      }
+
+      return null;
+   }
+
+   private static bool IsDeclaredPartial(INamedTypeSymbol typeSymbol)
+   {
+      var refs = typeSymbol.DeclaringSyntaxReferences;
+
+      for (var i = 0; i < refs.Length; i++)
+      {
+         if (refs[i].GetSyntax() is TypeDeclarationSyntax declaration)
+         {
+            var modifiers = declaration.Modifiers;
+
+            for (var j = 0; j < modifiers.Count; j++)
+            {
+               if (modifiers[j].IsKind(SyntaxKind.PartialKeyword))
+               {
+                  return true;
+               }
+            }
+         }
+      }
+
+      return false;
+   }
+
+   private static AuditTypeHeaderSpec BuildTypeHeader(INamedTypeSymbol typeSymbol)
+   {
+      var ns = typeSymbol.ContainingNamespace.IsGlobalNamespace
+         ? null
+         : typeSymbol.ContainingNamespace.ToDisplayString();
+
+      var containers = new List<AuditTypeContainerSpec>();
+      var current = typeSymbol.ContainingType;
+
+      while (current is not null)
+      {
+         containers.Add(new AuditTypeContainerSpec(GetDeclarationKeyword(current), current.Name));
+         current = current.ContainingType;
+      }
+
+      containers.Reverse();
+
+      var hintParts = new List<string>(containers.Count + 2);
+
+      if (ns is not null)
+      {
+         hintParts.Add(ns.Replace('.', '_'));
+      }
+
+      for (var i = 0; i < containers.Count; i++)
+      {
+         hintParts.Add(containers[i].Name);
+      }
+
+      hintParts.Add(typeSymbol.Name);
+
+      return new AuditTypeHeaderSpec(
+         ns,
+         new SequenceArray<AuditTypeContainerSpec>(containers.ToArray()),
+         GetDeclarationKeyword(typeSymbol),
+         typeSymbol.Name,
+         string.Join("_", hintParts));
+   }
+
+   private static string GetDeclarationKeyword(INamedTypeSymbol typeSymbol)
+   {
+      if (typeSymbol.IsRecord)
+      {
+         return typeSymbol.IsValueType
+            ? (typeSymbol.IsReadOnly ? "readonly partial record struct" : "partial record struct")
+            : "partial record class";
+      }
+
+      if (typeSymbol.IsValueType)
+      {
+         return typeSymbol.IsReadOnly ? "readonly partial struct" : "partial struct";
+      }
+
+      return "partial class";
+   }
+
+   private static string FormatDefaultLiteral(IParameterSymbol parameter)
+   {
+      var value = parameter.ExplicitDefaultValue;
+
+      if (value is null)
+      {
+         return "default";
+      }
+
+      if (parameter.Type.TypeKind == TypeKind.Enum)
+      {
+         var fqn = parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+         return $"({fqn}){Convert.ToInt64(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture)}";
+      }
+
+      return value switch
+      {
+         bool b => b ? "true" : "false",
+         string s => AuditCodeFormattingHelper.FormatLiteral(s),
+         char c => SymbolDisplay.FormatLiteral(c, quote: true),
+         float f => f.ToString("R", CultureInfo.InvariantCulture) + "f",
+         double d => d.ToString("R", CultureInfo.InvariantCulture) + "d",
+         decimal dec => dec.ToString(CultureInfo.InvariantCulture) + "m",
+         long l => l.ToString(CultureInfo.InvariantCulture) + "L",
+         ulong ul => ul.ToString(CultureInfo.InvariantCulture) + "UL",
+         uint ui => ui.ToString(CultureInfo.InvariantCulture) + "U",
+         _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? "default"
+      };
+   }
+
+   private static bool IsTypeEffectivelyPublic(ITypeSymbol type)
+   {
+      if (type is IArrayTypeSymbol array)
+      {
+         return IsTypeEffectivelyPublic(array.ElementType);
+      }
+
+      if (type is INamedTypeSymbol named)
+      {
+         var current = named;
+
+         while (current is not null)
+         {
+            if (current.DeclaredAccessibility != Accessibility.Public)
+            {
+               return false;
+            }
+
+            current = current.ContainingType;
+         }
+
+         var typeArgs = named.TypeArguments;
+
+         for (var i = 0; i < typeArgs.Length; i++)
+         {
+            if (!IsTypeEffectivelyPublic(typeArgs[i]))
+            {
+               return false;
+            }
+         }
+      }
+
+      return true;
+   }
+
+   private static bool AllParameterTypesPublic(SequenceArray<AuditConstructorParameterSpec> parameters)
+   {
+      var items = parameters.Array;
+
+      for (var i = 0; i < items.Length; i++)
+      {
+         if (!items[i].TypeIsPublic)
+         {
+            return false;
+         }
+      }
+
+      return true;
+   }
+}
