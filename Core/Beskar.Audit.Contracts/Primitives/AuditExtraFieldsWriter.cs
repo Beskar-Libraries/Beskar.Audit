@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 
 namespace Beskar.Audit.Contracts.Primitives;
@@ -162,13 +163,13 @@ public ref struct AuditExtraFieldsWriter(Utf8JsonWriter writer)
    {
       Span<char> buffer = stackalloc char[64];
 
-      if (value.TryFormat(buffer, out var written, "c"))
+      if (value.TryFormat(buffer, out var written, "c", CultureInfo.InvariantCulture))
       {
          _writer.WriteString(name, buffer[..written]);
       }
       else
       {
-         _writer.WriteString(name, value.ToString("c"));
+         _writer.WriteString(name, value.ToString("c", CultureInfo.InvariantCulture));
       }
 
       _count++;

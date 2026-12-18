@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Beskar.Audit.Contracts.Enums;
 
 namespace Beskar.Audit.Recording;
@@ -17,7 +18,7 @@ public sealed class AuditRecorderOptions
    /// <summary>Time source used to stamp record timestamps and UUIDv7 identifiers.</summary>
    public TimeProvider TimeProvider { get; set; } = TimeProvider.System;
 
-   /// <summary>Enables OpenTelemetry <see cref="System.Diagnostics.Activity"/> spans on audit writes and operations.</summary>
+   /// <summary>Enables OpenTelemetry <see cref="Activity"/> spans on audit writes and operations.</summary>
    public bool EnableTracing { get; set; }
 
    /// <summary>Optional default BCP-47 language tag used when formatting event messages at write time.</summary>

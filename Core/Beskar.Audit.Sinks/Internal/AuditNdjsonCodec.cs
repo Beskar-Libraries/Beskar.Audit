@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Globalization;
 using System.Text.Json;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Models;
@@ -210,7 +211,7 @@ internal static class AuditNdjsonCodec
             else if (reader.ValueTextEquals("ph"u8))
             {
                if (!reader.Read()) break;
-               if (AuditHash.TryParse(reader.GetString(), null, out var parsedPrev))
+               if (AuditHash.TryParse(reader.GetString(), CultureInfo.InvariantCulture, out var parsedPrev))
                {
                   previousHash = parsedPrev;
                }
@@ -218,7 +219,7 @@ internal static class AuditNdjsonCodec
             else if (reader.ValueTextEquals("h"u8))
             {
                if (!reader.Read()) break;
-               if (AuditHash.TryParse(reader.GetString(), null, out var parsedHash))
+               if (AuditHash.TryParse(reader.GetString(), CultureInfo.InvariantCulture, out var parsedHash))
                {
                   hash = parsedHash;
                }

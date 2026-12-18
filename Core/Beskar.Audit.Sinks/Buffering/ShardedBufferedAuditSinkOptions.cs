@@ -1,4 +1,5 @@
 using Beskar.Audit.Contracts.Enums;
+using Beskar.Audit.Contracts.Interfaces;
 
 namespace Beskar.Audit.Sinks.Buffering;
 
@@ -24,7 +25,7 @@ public sealed class ShardedBufferedAuditSinkOptions
 
    /// <summary>
    /// When <c>true</c>, each shard worker computes per-scope tamper-evident hash chains lock-free across cores
-   /// using the injected <see cref="Contracts.Interfaces.IAuditHasher"/>.
+   /// using the injected <see cref="IAuditHasher"/>.
    /// </summary>
    public bool AssignHashChainPerShard { get; set; }
 

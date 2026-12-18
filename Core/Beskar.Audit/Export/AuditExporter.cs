@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Globalization;
 using System.Text;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Models;
@@ -93,19 +94,19 @@ public static class AuditExporter
             ? messageFormatter(record) ?? record.Message
             : record.Message;
 
-         await writer.WriteAsync(record.Id.Value.ToString("D")).ConfigureAwait(false);
+         await writer.WriteAsync(record.Id.Value.ToString("D", CultureInfo.InvariantCulture)).ConfigureAwait(false);
          await writer.WriteAsync(',').ConfigureAwait(false);
-         await writer.WriteAsync(record.OccurredAtUtc.ToString("O")).ConfigureAwait(false);
+         await writer.WriteAsync(record.OccurredAtUtc.ToString("O", CultureInfo.InvariantCulture)).ConfigureAwait(false);
          await writer.WriteAsync(',').ConfigureAwait(false);
          await writer.WriteAsync(FormatCsvCell(record.ScopeType, neutralizeFormulaInjection)).ConfigureAwait(false);
          await writer.WriteAsync(',').ConfigureAwait(false);
          await writer.WriteAsync(FormatCsvCell(record.ScopeId, neutralizeFormulaInjection)).ConfigureAwait(false);
          await writer.WriteAsync(',').ConfigureAwait(false);
-         await writer.WriteAsync(record.ScopeSequence.Value.ToString()).ConfigureAwait(false);
+         await writer.WriteAsync(record.ScopeSequence.Value.ToString(CultureInfo.InvariantCulture)).ConfigureAwait(false);
          await writer.WriteAsync(',').ConfigureAwait(false);
          await writer.WriteAsync(FormatCsvCell(record.EventCode, neutralizeFormulaInjection)).ConfigureAwait(false);
          await writer.WriteAsync(',').ConfigureAwait(false);
-         await writer.WriteAsync(record.EventVersion.ToString()).ConfigureAwait(false);
+         await writer.WriteAsync(record.EventVersion.ToString(CultureInfo.InvariantCulture)).ConfigureAwait(false);
          await writer.WriteAsync(',').ConfigureAwait(false);
          await writer.WriteAsync(FormatCsvCell(record.Category, neutralizeFormulaInjection)).ConfigureAwait(false);
          await writer.WriteAsync(',').ConfigureAwait(false);

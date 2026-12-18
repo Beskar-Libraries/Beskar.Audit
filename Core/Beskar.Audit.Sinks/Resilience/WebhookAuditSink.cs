@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Globalization;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
@@ -188,7 +189,7 @@ public sealed class WebhookAuditSink : IAuditSink, IDisposable
       if (!string.IsNullOrEmpty(_options.TimestampHeaderName))
       {
          var unixSeconds = _options.TimeProvider.GetUtcNow().ToUnixTimeSeconds();
-         request.Headers.TryAddWithoutValidation(_options.TimestampHeaderName, unixSeconds.ToString());
+         request.Headers.TryAddWithoutValidation(_options.TimestampHeaderName, unixSeconds.ToString(CultureInfo.InvariantCulture));
       }
 
       if (_hmacKey is not null)

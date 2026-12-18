@@ -5,7 +5,7 @@ This document defines the mandatory coding style, performance, and architecture 
 ## File & Type Organization
 * **Strictly One Type Per File**: Never declare more than one top-level type (`class`, `struct`, `record`, `record struct`, `interface`, `enum`, or `delegate`) in a single `.cs` file. Small spec models, records, attributes, exceptions, and enums must each reside in their own dedicated file.
 * **File Naming**: Every `.cs` file must match the name of the type it declares. Partial types split by responsibility must use `<TypeName>.<Responsibility>.cs`.
-* **File-Scoped Namespaces**: Always use file-scoped namespaces (for example, `namespace Beskar.Audit.Core;`).
+* **File-Scoped Namespaces & Clean `using` Directives**: Always use file-scoped namespaces (for example, `namespace Beskar.Audit.Core;`). Never inline long namespace prefixes on type names (such as `Microsoft.EntityFrameworkCore.Metadata.Builders.EntityTypeBuilder<T>`); import namespaces with `using` directives instead.
 
 ## Indentation & Spacing
 * **3-Space Indentation**: Always use exactly **3 spaces** for indentation across C# files and generated source output. Never use tabs or 4 spaces.
@@ -18,6 +18,7 @@ This document defines the mandatory coding style, performance, and architecture 
 * **Implicit Typing (`var`)**: Prefer `var` for local variable declarations whenever the type is clear.
 * **Explicit `public` in Interfaces**: Always write an explicit `public` access modifier on every interface member (methods, properties, indexers, events, and `static abstract` members).
 * **Extension Blocks (`extension(...)`)**: Always declare extension methods and properties using C# 14 `extension(...)` blocks rather than legacy `this T` extension method parameters.
+* **Explicit Culture / `IFormatProvider`**: Always pass `CultureInfo.InvariantCulture` (or an explicit `IFormatProvider`) to `Parse`, `TryParse`, `ToString`, `TryFormat`, and formatting APIs whenever an overload accepts one; never pass `null` or depend on ambient thread culture.
 * **Collection Expressions**: Prefer C# collection expressions (`[1, 2, 3]`, `[]`) over array creation expressions (`new int[] { 1, 2, 3 }`, `new[] { 1, 2, 3 }`, or `Array.Empty<T>()`).
    * *Incorrect*: `var values = new int[] { 1, 2, 3 };`
    * *Correct*: `int[] values = [1, 2, 3];`
@@ -59,6 +60,7 @@ This document defines the mandatory coding style, performance, and architecture 
 
 ## Testing Guidelines
 * **Framework**: Use `TUnit` on `Microsoft.Testing.Platform`.
+* **Deterministic Tests**: Always keep tests 100% deterministic — use injected `TimeProvider` / fake clocks, seeded randomness, explicit flush/synchronization signals, and isolated temp paths rather than wall-clock sleeps or flaky timing assumptions.
 * **Test Naming without Underscores**: Test method names must **not** contain underscores (`_`). Use PascalCase to describe the scenario and expected behavior.
    * *Incorrect*: `Empty_ReturnsDefaultState`
    * *Correct*: `EmptyReturnsDefaultState`
