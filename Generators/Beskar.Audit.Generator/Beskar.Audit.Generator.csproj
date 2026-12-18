@@ -7,7 +7,7 @@
       <Nullable>enable</Nullable>
       <Title>Beskar.Audit.Generator</Title>
       <Description>Roslyn incremental source generator for zero-reflection, compile-time Beskar.Audit events, serializers, and localized templates.</Description>
-      <IsPackable>true</IsPackable>
+      <IsPackable>false</IsPackable>
       <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
       <IncludeBuildOutput>false</IncludeBuildOutput>
       <IncludeSymbols>false</IncludeSymbols>

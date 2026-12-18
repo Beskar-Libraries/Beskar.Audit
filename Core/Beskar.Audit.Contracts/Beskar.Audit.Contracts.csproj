@@ -4,14 +4,15 @@
       <Title>Beskar.Audit.Contracts</Title>
       <Description>Core contracts, attributes, models, and abstractions for the Beskar.Audit framework.</Description>
       <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
       <IsAotCompatible>true</IsAotCompatible>
       <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
    </PropertyGroup>
 
    <ItemGroup>
       <PackageReference Include="Beskar.Memory" />
-      <PackageReference Include="Beskar.Memory.Code.EnumGenerator" PrivateAssets="analyzers" />
-      <PackageReference Include="Beskar.Memory.Code.TypeIdGenerator" PrivateAssets="analyzers" />
+      <PackageReference Include="Beskar.Memory.Code.EnumGenerator" PrivateAssets="analyzers;build;buildTransitive" />
+      <PackageReference Include="Beskar.Memory.Code.TypeIdGenerator" PrivateAssets="analyzers;build;buildTransitive" />
    </ItemGroup>
 
 </Project>

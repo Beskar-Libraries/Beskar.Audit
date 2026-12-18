@@ -4,6 +4,7 @@
       <Title>Beskar.Audit.Sinks</Title>
       <Description>High-performance built-in audit sinks, sharded buffering, sampling, deduplication, and failover pipelines for Beskar.Audit.</Description>
       <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
       <IsAotCompatible>true</IsAotCompatible>
       <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
    </PropertyGroup>

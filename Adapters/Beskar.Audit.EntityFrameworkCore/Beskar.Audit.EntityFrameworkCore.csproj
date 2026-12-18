@@ -4,6 +4,7 @@
       <Title>Beskar.Audit.EntityFrameworkCore</Title>
       <Description>Entity Framework Core storage adapter, batch fast-path writer, and query store for Beskar.Audit.</Description>
       <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
    </PropertyGroup>
 
    <ItemGroup>

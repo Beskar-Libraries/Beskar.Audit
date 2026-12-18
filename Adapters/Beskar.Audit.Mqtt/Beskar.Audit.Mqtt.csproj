@@ -4,6 +4,7 @@
       <Title>Beskar.Audit.Mqtt</Title>
       <Description>NativeAOT-compatible MQTT transport adapter for Beskar.Audit enabling publishing and ingesting audit records over Beskar.Mqtt clients and servers.</Description>
       <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
       <IsAotCompatible>true</IsAotCompatible>
    </PropertyGroup>
 
@@ -13,7 +14,7 @@
 
    <ItemGroup>
       <PackageReference Include="Beskar.Memory" />
-      <PackageReference Include="Beskar.Memory.Code.EnumGenerator" PrivateAssets="analyzers" />
+      <PackageReference Include="Beskar.Memory.Code.EnumGenerator" PrivateAssets="analyzers;build;buildTransitive" />
       <PackageReference Include="Beskar.Mqtt.Client" />
       <PackageReference Include="Beskar.Mqtt.Server" />
    </ItemGroup>

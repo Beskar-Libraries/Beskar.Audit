@@ -4,6 +4,7 @@
       <Title>Beskar.Audit.PostgreSql</Title>
       <Description>Native high-throughput PostgreSQL audit sink (binary COPY) and query store adapter backed by Npgsql for Beskar.Audit.</Description>
       <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
       <IsAotCompatible>true</IsAotCompatible>
    </PropertyGroup>
 
