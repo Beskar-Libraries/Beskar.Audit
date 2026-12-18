@@ -16,6 +16,7 @@ This document defines the mandatory coding style, performance, and architecture 
 * **Precise & Self-Explaining**: Code must be expressive, readable, and clean. Type, method, and variable names should clearly state their intent.
 * **Sharp XML Comments**: Document public APIs with sharp, concise, focused XML comments. Avoid verbose boilerplate descriptions.
 * **Implicit Typing (`var`)**: Prefer `var` for local variable declarations whenever the type is clear.
+* **Explicit `public` in Interfaces**: Always write an explicit `public` access modifier on every interface member (methods, properties, indexers, events, and `static abstract` members).
 * **Collection Expressions**: Prefer C# collection expressions (`[1, 2, 3]`, `[]`) over array creation expressions (`new int[] { 1, 2, 3 }`, `new[] { 1, 2, 3 }`, or `Array.Empty<T>()`).
    * *Incorrect*: `var values = new int[] { 1, 2, 3 };`
    * *Correct*: `int[] values = [1, 2, 3];`
