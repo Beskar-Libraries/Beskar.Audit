@@ -16,6 +16,7 @@
   </Folder>
   <Folder Name="/Adapters/">
     <Project Path="Adapters/Beskar.Audit.EntityFrameworkCore/Beskar.Audit.EntityFrameworkCore.csproj" />
+    <Project Path="Adapters/Beskar.Audit.Mqtt/Beskar.Audit.Mqtt.csproj" />
     <Project Path="Adapters/Beskar.Audit.PostgreSql/Beskar.Audit.PostgreSql.csproj" />
   </Folder>
   <Folder Name="/Core/">
@@ -28,6 +29,7 @@
   </Folder>
   <Folder Name="/Documentation/Adapters/">
     <File Path="Documentation/Adapters/EntityFrameworkCore.md" />
+    <File Path="Documentation/Adapters/Mqtt.md" />
     <File Path="Documentation/Adapters/PostgreSql.md" />
   </Folder>
   <Folder Name="/Documentation/Core/">
@@ -53,6 +55,7 @@
     <Project Path="Examples/Beskar.Audit.Example.Core/Beskar.Audit.Example.Core.csproj" />
     <Project Path="Examples/Beskar.Audit.Example.EntityFrameworkCore/Beskar.Audit.Example.EntityFrameworkCore.csproj" />
     <Project Path="Examples/Beskar.Audit.Example.Localization/Beskar.Audit.Example.Localization.csproj" />
+    <Project Path="Examples/Beskar.Audit.Example.Mqtt/Beskar.Audit.Example.Mqtt.csproj" />
     <Project Path="Examples/Beskar.Audit.Example.PostgreSql/Beskar.Audit.Example.PostgreSql.csproj" />
     <Project Path="Examples/Beskar.Audit.Example.ResiliencePipeline/Beskar.Audit.Example.ResiliencePipeline.csproj" />
     <Project Path="Examples/Beskar.Audit.Example.SecurityOps/Beskar.Audit.Example.SecurityOps.csproj" />
@@ -69,6 +72,7 @@
     <Project Path="Tests/Beskar.Audit.Tests/Beskar.Audit.Tests.csproj" />
     <Project Path="Tests/Beskar.Audit.Sinks.Tests/Beskar.Audit.Sinks.Tests.csproj" />
     <Project Path="Tests/Beskar.Audit.EntityFrameworkCore.Tests/Beskar.Audit.EntityFrameworkCore.Tests.csproj" />
+    <Project Path="Tests/Beskar.Audit.Mqtt.Tests/Beskar.Audit.Mqtt.Tests.csproj" />
     <Project Path="Tests/Beskar.Audit.PostgreSql.Tests/Beskar.Audit.PostgreSql.Tests.csproj" />
   </Folder>
 </Solution>

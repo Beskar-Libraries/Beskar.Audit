@@ -10,6 +10,7 @@ High-throughput, NativeAOT-compatible, source-generated auditing framework for .
 | `Beskar.Audit` | Core recorder, redaction, AES-256-GCM crypto-shredding, hash chains, checkpoints, hydration, time-travel, live streaming, anomaly detection, upcasting, exports, telemetry, and bundled Roslyn source generator. |
 | `Beskar.Audit.Sinks` | In-memory, rotating NDJSON file, composite, filtered, buffered, sharded, sampling, burst-deduplicating, resilient (WAL failover), and HMAC webhook sinks. |
 | `Beskar.Audit.EntityFrameworkCore` | `SaveChanges` interceptor, scoped/factory sinks, chunked parameterized bulk insert, transactional outbox relay, durable Master-KEK subject key store, and query/checkpoint/purge reader. |
+| `Beskar.Audit.Mqtt` | NativeAOT `Beskar.Mqtt` client sink, push receiver, distributed `IAuditLiveStream`, NDJSON batching, MQTT 5.0 HMAC-SHA256 signing, and broker-side `MqttServer` ingestion bridge. |
 | `Beskar.Audit.PostgreSql` | Native binary `COPY` ingestion, range-partitioned monthly table DDL, `snake_case` layout support, keyset cursor reader, checkpoints, and retention purging over `NpgsqlDataSource`. |
 
 ## Minimal Setup
@@ -57,6 +58,7 @@ await recorder.ForGuild("g-42").MemberBannedAsync("u-mod", "u-raider", "Spam");
 
 ### Adapters
 - [Entity Framework Core](Adapters/EntityFrameworkCore.md) — model config, `SaveChanges` interceptor, bulk insert, outbox, Master-KEK key store.
+- [MQTT (`Beskar.Mqtt`)](Adapters/Mqtt.md) — client sink, push receiver, distributed `IAuditLiveStream`, HMAC-SHA256 signing, and `MqttServer` broker ingestion.
 - [PostgreSQL](Adapters/PostgreSql.md) — binary `COPY`, monthly range partitions, `snake_case`, native `NpgsqlDataSource` reader.
 
 ## Runnable Examples
@@ -64,6 +66,7 @@ All examples live under `../Examples/` and run directly with `dotnet run --proje
 - `Beskar.Audit.Example.Core`
 - `Beskar.Audit.Example.Localization`
 - `Beskar.Audit.Example.EntityFrameworkCore`
+- `Beskar.Audit.Example.Mqtt`
 - `Beskar.Audit.Example.PostgreSql` (includes `docker-compose.yml` for PostgreSQL 17)
 - `Beskar.Audit.Example.ResiliencePipeline`
 - `Beskar.Audit.Example.Upcasting`
