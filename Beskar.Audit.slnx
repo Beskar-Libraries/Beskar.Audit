@@ -23,7 +23,32 @@
     <Project Path="Core/Beskar.Audit.Sinks/Beskar.Audit.Sinks.csproj" />
     <Project Path="Core/Beskar.Audit/Beskar.Audit.csproj" />
   </Folder>
-  <Folder Name="/Documentation/" />
+  <Folder Name="/Documentation/">
+    <File Path="Documentation/README.md" />
+  </Folder>
+  <Folder Name="/Documentation/Adapters/">
+    <File Path="Documentation/Adapters/EntityFrameworkCore.md" />
+    <File Path="Documentation/Adapters/PostgreSql.md" />
+  </Folder>
+  <Folder Name="/Documentation/Core/">
+    <File Path="Documentation/Core/Auto-Diffs.md" />
+    <File Path="Documentation/Core/Batch-Hydration.md" />
+    <File Path="Documentation/Core/Context-And-Operations.md" />
+    <File Path="Documentation/Core/Events-And-Source-Generator.md" />
+    <File Path="Documentation/Core/Export-And-Telemetry.md" />
+    <File Path="Documentation/Core/Hash-Chains-And-Checkpoints.md" />
+    <File Path="Documentation/Core/Localization.md" />
+    <File Path="Documentation/Core/Privacy-And-Crypto-Shredding.md" />
+    <File Path="Documentation/Core/Querying-And-Governance.md" />
+    <File Path="Documentation/Core/Streaming-And-Anomalies.md" />
+    <File Path="Documentation/Core/Time-Travel.md" />
+    <File Path="Documentation/Core/Upcasting.md" />
+  </Folder>
+  <Folder Name="/Documentation/Sinks/">
+    <File Path="Documentation/Sinks/Buffering-And-Sharding.md" />
+    <File Path="Documentation/Sinks/Built-In-Sinks.md" />
+    <File Path="Documentation/Sinks/Shaping-And-Resilience.md" />
+  </Folder>
   <Folder Name="/Examples/">
     <Project Path="Examples/Beskar.Audit.Example.Core/Beskar.Audit.Example.Core.csproj" />
     <Project Path="Examples/Beskar.Audit.Example.EntityFrameworkCore/Beskar.Audit.Example.EntityFrameworkCore.csproj" />
