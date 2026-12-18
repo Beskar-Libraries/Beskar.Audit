@@ -1,0 +1,187 @@
+using Beskar.Audit.Contracts.Interfaces;
+using Beskar.Audit.Contracts.Models;
+using Beskar.Memory.Writers;
+
+namespace Beskar.Audit.Hydration;
+
+/// <summary>
+/// Extension members for consuming <see cref="AuditHydratedPage"/> lookups and composing hydrated readers.
+/// </summary>
+public static class AuditHydrationExtensions
+{
+   private const int StackCharThreshold = 256;
+
+   extension(AuditHydratedPage page)
+   {
+      /// <summary>Attempts to look up the hydrated actor entity card for <paramref name="record"/>.</summary>
+      public bool TryGetActor(AuditRecord record, out AuditResolvedEntity? entity, string entityType = "user")
+      {
+         ArgumentNullException.ThrowIfNull(record);
+
+         return page.TryResolve(entityType, record.ActorId, out entity);
+      }
+
+      /// <summary>Attempts to look up the hydrated target entity card for <paramref name="record"/>.</summary>
+      public bool TryGetTarget(AuditRecord record, out AuditResolvedEntity? entity, string entityType = "user")
+      {
+         ArgumentNullException.ThrowIfNull(record);
+
+         return page.TryResolve(entityType, record.TargetId, out entity);
+      }
+
+      /// <summary>Attempts to look up a strongly-typed raw domain DTO attached to a hydrated entity card.</summary>
+      public bool TryGetRaw<T>(string entityType, string? id, out T? value)
+      {
+         if (page.TryResolve(entityType, id, out var entity) && entity is not null)
+         {
+            return entity.TryGetRaw(out value);
+         }
+
+         value = default;
+         return false;
+      }
+
+      /// <summary>Returns the hydrated display name for <paramref name="id"/>, or <paramref name="fallback"/> if unresolved.</summary>
+      public string? GetDisplayName(string entityType, string? id, string? fallback = null)
+         => page.TryResolve(entityType, id, out var entity) && !string.IsNullOrEmpty(entity?.DisplayName)
+            ? entity.DisplayName
+            : fallback ?? id;
+
+      /// <summary>
+      /// Formats a record's message and replaces raw <c>ActorId</c> / <c>TargetId</c> tokens with hydrated display names
+      /// using safe identifier-boundary matching.
+      /// </summary>
+      public string? FormatMessageWithDisplayNames(
+         AuditRecord record,
+         Func<AuditRecord, string?>? baseMessageFormatter = null,
+         string actorEntityType = "user",
+         string targetEntityType = "user")
+      {
+         ArgumentNullException.ThrowIfNull(record);
+
+         var message = baseMessageFormatter is not null
+            ? baseMessageFormatter(record) ?? record.Message
+            : record.Message;
+
+         if (string.IsNullOrEmpty(message))
+         {
+            return message;
+         }
+
+         var replacements = new List<(string Id, string DisplayName)>(2);
+
+         if (!string.IsNullOrEmpty(record.ActorId)
+            && page.TryResolve(actorEntityType, record.ActorId, out var actor)
+            && !string.IsNullOrEmpty(actor?.DisplayName))
+         {
+            replacements.Add((record.ActorId, actor.DisplayName));
+         }
+
+         if (!string.IsNullOrEmpty(record.TargetId)
+            && !string.Equals(record.TargetId, record.ActorId, StringComparison.Ordinal)
+            && page.TryResolve(targetEntityType, record.TargetId, out var target)
+            && !string.IsNullOrEmpty(target?.DisplayName))
+         {
+            replacements.Add((record.TargetId, target.DisplayName));
+         }
+
+         if (replacements.Count == 0)
+         {
+            return message;
+         }
+
+         replacements.Sort(static (left, right) => right.Id.Length.CompareTo(left.Id.Length));
+         var current = message;
+
+         for (var i = 0; i < replacements.Count; i++)
+         {
+            current = ReplaceTokenBoundary(current, replacements[i].Id, replacements[i].DisplayName);
+         }
+
+         return current;
+      }
+   }
+
+   extension(IAuditReader reader)
+   {
+      /// <summary>Wraps this reader with batch entity hydration via <paramref name="hydrator"/>.</summary>
+      public AuditHydratedReader WithHydration(AuditBatchHydrator hydrator)
+         => new(reader, hydrator);
+
+      /// <summary>Queries a page and hydrates all matching entity references using <paramref name="hydrator"/>.</summary>
+      public async ValueTask<AuditHydratedPage> QueryHydratedPageAsync(
+         AuditQuery query,
+         AuditBatchHydrator hydrator,
+         IReadOnlyCollection<string>? includeEntityTypes = null,
+         CancellationToken ct = default)
+      {
+         ArgumentNullException.ThrowIfNull(reader);
+         ArgumentNullException.ThrowIfNull(query);
+         ArgumentNullException.ThrowIfNull(hydrator);
+
+         var page = await reader.QueryPageAsync(query, ct).ConfigureAwait(false);
+         return await hydrator.HydrateAsync(page, includeEntityTypes, ct).ConfigureAwait(false);
+      }
+   }
+
+   private static string ReplaceTokenBoundary(string input, string token, string replacement)
+   {
+      var inputSpan = input.AsSpan();
+      var tokenSpan = token.AsSpan();
+      var replacementSpan = replacement.AsSpan();
+      var index = inputSpan.IndexOf(tokenSpan, StringComparison.Ordinal);
+
+      if (index < 0)
+      {
+         return input;
+      }
+
+      var writer = new BufferWriter<char>(stackalloc char[StackCharThreshold]);
+
+      try
+      {
+         var position = 0;
+         var replaced = false;
+
+         while (index >= 0)
+         {
+            var leftOk = index == 0 || !IsIdentifierChar(inputSpan[index - 1]);
+            var end = index + tokenSpan.Length;
+            var rightOk = end >= inputSpan.Length || !IsIdentifierChar(inputSpan[end]);
+
+            if (leftOk && rightOk)
+            {
+               writer.Write(inputSpan[position..index]);
+               writer.Write(replacementSpan);
+
+               position = end;
+               replaced = true;
+
+               var nextRelative = inputSpan[position..].IndexOf(tokenSpan, StringComparison.Ordinal);
+               index = nextRelative >= 0 ? position + nextRelative : -1;
+            }
+            else
+            {
+               var searchStart = index + 1;
+               var nextRelative = inputSpan[searchStart..].IndexOf(tokenSpan, StringComparison.Ordinal);
+               index = nextRelative >= 0 ? searchStart + nextRelative : -1;
+            }
+         }
+
+         if (!replaced)
+         {
+            return input;
+         }
+
+         writer.Write(inputSpan[position..]);
+         return writer.WrittenSpan.ToString();
+      }
+      finally
+      {
+         writer.Dispose();
+      }
+   }
+
+   private static bool IsIdentifierChar(char ch)
+      => char.IsLetterOrDigit(ch) || ch == '_';
+}
