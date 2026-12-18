@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <OutputType>Exe</OutputType>
+      <IsPackable>false</IsPackable>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <PackageReference Include="BenchmarkDotNet" />
+      <PackageReference Include="Npgsql" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Audit.Contracts\Beskar.Audit.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Audit\Beskar.Audit.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Audit.Sinks\Beskar.Audit.Sinks.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Audit.PostgreSql\Beskar.Audit.PostgreSql.csproj" />
+   </ItemGroup>
+
+</Project>

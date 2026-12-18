@@ -19,6 +19,12 @@
     <Project Path="Adapters/Beskar.Audit.Mqtt/Beskar.Audit.Mqtt.csproj" />
     <Project Path="Adapters/Beskar.Audit.PostgreSql/Beskar.Audit.PostgreSql.csproj" />
   </Folder>
+  <Folder Name="/Benchmarks/">
+    <Project Path="Benchmarks/Beskar.Audit.Benchmarks/Beskar.Audit.Benchmarks.csproj" />
+    <Project Path="Benchmarks/Beskar.Audit.EntityFrameworkCore.Benchmarks/Beskar.Audit.EntityFrameworkCore.Benchmarks.csproj" />
+    <Project Path="Benchmarks/Beskar.Audit.Mqtt.Benchmarks/Beskar.Audit.Mqtt.Benchmarks.csproj" />
+    <Project Path="Benchmarks/Beskar.Audit.PostgreSql.Benchmarks/Beskar.Audit.PostgreSql.Benchmarks.csproj" />
+  </Folder>
   <Folder Name="/Core/">
     <Project Path="Core/Beskar.Audit.Contracts/Beskar.Audit.Contracts.csproj" />
     <Project Path="Core/Beskar.Audit.Sinks/Beskar.Audit.Sinks.csproj" />

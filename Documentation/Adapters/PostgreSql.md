@@ -7,7 +7,7 @@ Native, NativeAOT-compatible PostgreSQL ingestion and querying built directly on
 ## Registration
 
 ```csharp
-services.AddBeskarAudit(o => o.HashChainMode = AuditHashChainMode.InSink)
+services.AddBeskarAudit(o => o.HashChainMode = AuditHashChainMode.PerShard)
    .AddPostgresCopySink(connectionString, o =>
    {
       o.Schema = "audit";
