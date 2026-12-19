@@ -7,7 +7,7 @@ namespace Beskar.Audit.Generator;
 public sealed partial class AuditGenerator : IIncrementalGenerator
 {
    public const string GeneratorName = "Beskar.Audit.Generator";
-   public const string GeneratorVersion = "11.0.0";
+   public const string GeneratorVersion = "11.0.1";
 
    public void Initialize(IncrementalGeneratorInitializationContext context)
    {

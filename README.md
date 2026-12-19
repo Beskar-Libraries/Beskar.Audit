@@ -45,7 +45,7 @@ Main reasons for why you should consider using `Beskar.Audit` for your next **Au
 - **Forensics, Ops & Exports**: Zero-N+1 batched hydration, point-in-time state time-travel, live filtered streams, sliding-window anomaly detection, immutable schema upcasting, and streaming NDJSON / formula-safe CSV / CEF:0 SIEM exports.
 - **Pluggable Sinks & Adapters**: Rotating NDJSON files, sharded buffering, sampling, burst coalescing, circuit-breaker WAL failover, HMAC webhooks, EF Core, native PostgreSQL binary `COPY` + monthly partitioning, and `Beskar.Mqtt` client/broker transport.
 - **Native OpenTelemetry**: Built-in `System.Diagnostics.Metrics` (`Beskar.Audit`) and `ActivitySource` tracing for recording, write latency, anomaly alerts, and sink pipeline callbacks.
-- **Battle-Tested**: **1,123** deterministic tests across all 7 test projects (contracts, core, source generator, sinks, EF Core, PostgreSQL, and MQTT).
+- **Battle-Tested**: **1,130** deterministic tests across all 7 test projects (contracts, core, source generator, sinks, EF Core, PostgreSQL, and MQTT).
 
 ---
 
