@@ -42,19 +42,14 @@
 
 Main reasons for why you should consider using `Beskar.Audit` for your next **Auditing**, **Compliance**, or **Event Forensics** use case:
 
-- Made with passion and love for the craft.
-- Built for modern **`.NET 11`** using `C#` and designed to be highly performant, low-allocation, NativeAOT-compatible, and easy to use.
-- **Extreme Performance**: Up to **2.0M** source-generated events/s single-threaded, **6.3M** lock-free sharded hash-chained records/s, **52.9M** localized messages/s, **~971K** signed MQTT records/s over TCP QoS 1, and **0 B** allocations for NDJSON line writes and MQTT HMAC-SHA256 signing/verification.
-- **Roslyn Incremental Source Generator**: Compile-time `[AuditEvent]` and `[AuditDiff]` code generation producing zero-reflection UTF-8 JSON serializers, strongly-typed scope facades, and localized formatters.
-- **Cryptographic Tamper Evidence**: Per-scope SHA-256 hash chains with HMAC-SHA256 and ECDSA P-256 signed checkpoints plus O(delta) verification.
-- **Privacy & GDPR Crypto-Shredding**: Declarative `[AuditRedact]`, `[AuditHash]`, `[AuditIgnore]`, and `[AuditPersonalData]` backed by AES-256-GCM per-subject DEKs (with optional Master KEK wrapping) for instant GDPR erasure without breaking hash chains.
-- **Compile-Time Localization**: Multi-language message templates (`[AuditTemplate]`, split partial files, assembly packs) with BCP-47 fallback and HTTP `Accept-Language` resolution.
-- **Zero-N+1 Hydration & Time-Travel**: Batched entity resolution with TTL/negative caching and point-in-time entity state reconstruction from diff histories.
-- **Real-Time Ops & Compliance Exports**: Live filtered subscriptions, sliding-window anomaly detection (`AntiNuke`, `CredentialStuffing`), immutable schema upcasting, and streaming NDJSON, formula-safe CSV, and CEF:0 SIEM exports.
-- **Pluggable Sinks & Adapters**: Rotating NDJSON files, multi-core sharded buffering, trace-consistent sampling, burst coalescing, circuit-breaker WAL failover, HMAC webhooks, Entity Framework Core, native PostgreSQL binary `COPY` + monthly partitioning, and `Beskar.Mqtt` client/broker transport.
-- **Native OpenTelemetry & Metrics**: Built-in `System.Diagnostics.Metrics` (`Beskar.Audit`) and `ActivitySource` spans for recording, write durations, and anomaly alerts, plus metric helpers for wiring sink batch/buffer/retry/drop callbacks.
-- **Comprehensive Test Suite**: Covered by automated deterministic tests (221) across all 7 test projects (contracts, core, source generator, sinks, Entity Framework Core, PostgreSQL, and MQTT).
-- **No external runtime dependencies** in core besides .NET and Beskar.
+- Made with passion and love for the craft — built for modern **`.NET 11`**, NativeAOT-compatible, with no external core runtime dependencies beyond `.NET` and `Beskar`.
+- **Extreme Performance**: Up to **2.0M** events/s single-threaded, **6.3M** sharded hash-chained records/s, **52.9M** localized messages/s, **~971K** signed MQTT records/s (QoS 1), and **0 B** allocations for NDJSON writes and MQTT HMAC signing/verification.
+- **Roslyn Source Generator**: Compile-time `[AuditEvent]` and `[AuditDiff]` code generation for zero-reflection UTF-8 serialization, typed scope facades, and localized templates (`[AuditTemplate]`, BCP-47 / `Accept-Language`).
+- **Tamper Evidence & GDPR Privacy**: Per-scope SHA-256 hash chains with HMAC-SHA256 / ECDSA P-256 checkpoints and O(delta) verification, plus declarative redaction/hashing and AES-256-GCM per-subject crypto-shredding (optional Master KEK) that preserves chain integrity.
+- **Forensics, Ops & Exports**: Zero-N+1 batched hydration, point-in-time state time-travel, live filtered streams, sliding-window anomaly detection, immutable schema upcasting, and streaming NDJSON / formula-safe CSV / CEF:0 SIEM exports.
+- **Pluggable Sinks & Adapters**: Rotating NDJSON files, sharded buffering, sampling, burst coalescing, circuit-breaker WAL failover, HMAC webhooks, EF Core, native PostgreSQL binary `COPY` + monthly partitioning, and `Beskar.Mqtt` client/broker transport.
+- **Native OpenTelemetry**: Built-in `System.Diagnostics.Metrics` (`Beskar.Audit`) and `ActivitySource` tracing for recording, write latency, anomaly alerts, and sink pipeline callbacks.
+- **Battle-Tested**: **1,123** deterministic tests across all 7 test projects (contracts, core, source generator, sinks, EF Core, PostgreSQL, and MQTT).
 
 ---
 
