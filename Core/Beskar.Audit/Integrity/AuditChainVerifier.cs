@@ -16,6 +16,7 @@ namespace Beskar.Audit.Integrity;
 public static class AuditChainVerifier
 {
    private const int StackSignatureThreshold = 128;
+   private const int MaxPendingReorderWindow = 1024;
 
    /// <summary>Creates a cryptographically signed checkpoint anchoring a scope's chain head.</summary>
    public static AuditCheckpoint CreateCheckpoint(
@@ -188,6 +189,8 @@ public static class AuditChainVerifier
          checkpointMatched = true;
       }
 
+      Dictionary<long, AuditRecord>? pending = null;
+
       await foreach (var record in orderedAscendingRecords.WithCancellation(ct).ConfigureAwait(false))
       {
          if (record.Hash.IsEmpty)
@@ -201,25 +204,60 @@ public static class AuditChainVerifier
                string.Create(CultureInfo.InvariantCulture, $"Record {record.Id.Value} is missing its computed hash."));
          }
 
-         if (expectedScope.HasValue)
+         if (record.ScopeSequence == expectedSequence)
          {
-            if (record.ScopeKey != expectedScope.Value)
+            var failure = VerifyNextRecord(
+               record,
+               effectiveHasher,
+               expectedCheckpoint,
+               ref expectedScope,
+               ref expectedSequence,
+               ref expectedPrevious,
+               ref lastSequence,
+               ref lastHash,
+               ref verifiedCount,
+               ref checkpointMatched);
+
+            if (failure.HasValue)
             {
-               return AuditChainVerificationResult.Failed(
-                  verifiedCount,
-                  lastSequence,
-                  lastHash,
-                  record.Id,
-                  AuditChainFailureReason.CheckpointMismatch,
-                  string.Create(CultureInfo.InvariantCulture, $"Record {record.Id.Value} belongs to scope '{record.ScopeKey}' instead of expected scope '{expectedScope.Value}'."));
+               return failure.Value;
             }
-         }
-         else
-         {
-            expectedScope = record.ScopeKey;
+
+            while (pending is not null && pending.Remove(expectedSequence.Value, out var queued))
+            {
+               var queuedFailure = VerifyNextRecord(
+                  queued,
+                  effectiveHasher,
+                  expectedCheckpoint,
+                  ref expectedScope,
+                  ref expectedSequence,
+                  ref expectedPrevious,
+                  ref lastSequence,
+                  ref lastHash,
+                  ref verifiedCount,
+                  ref checkpointMatched);
+
+               if (queuedFailure.HasValue)
+               {
+                  return queuedFailure.Value;
+               }
+            }
+
+            continue;
          }
 
-         if (record.ScopeSequence != expectedSequence)
+         if (expectedScope.HasValue && record.ScopeKey != expectedScope.Value)
+         {
+            return AuditChainVerificationResult.Failed(
+               verifiedCount,
+               lastSequence,
+               lastHash,
+               record.Id,
+               AuditChainFailureReason.CheckpointMismatch,
+               string.Create(CultureInfo.InvariantCulture, $"Record {record.Id.Value} belongs to scope '{record.ScopeKey}' instead of expected scope '{expectedScope.Value}'."));
+         }
+
+         if (record.ScopeSequence < expectedSequence)
          {
             return AuditChainVerificationResult.Failed(
                verifiedCount,
@@ -230,51 +268,44 @@ public static class AuditChainVerifier
                string.Create(CultureInfo.InvariantCulture, $"Expected sequence {expectedSequence.Value}, found {record.ScopeSequence.Value}."));
          }
 
-         if (record.PreviousHash.IsEmpty || !record.PreviousHash.Equals(expectedPrevious))
+         pending ??= new Dictionary<long, AuditRecord>(4);
+
+         if (!pending.TryAdd(record.ScopeSequence.Value, record))
          {
             return AuditChainVerificationResult.Failed(
                verifiedCount,
                lastSequence,
                lastHash,
                record.Id,
-               AuditChainFailureReason.PreviousHashMismatch,
-               string.Create(CultureInfo.InvariantCulture, $"PreviousHash mismatch at sequence {record.ScopeSequence.Value}."));
+               AuditChainFailureReason.SequenceGap,
+               string.Create(CultureInfo.InvariantCulture, $"Duplicate sequence {record.ScopeSequence.Value} encountered while expecting sequence {expectedSequence.Value}."));
          }
 
-         var recomputed = effectiveHasher.ComputeRecordHash(record, record.ScopeSequence, record.PreviousHash);
-
-         if (!recomputed.Equals(record.Hash))
+         if (pending.Count > MaxPendingReorderWindow)
          {
+            var lowestOverflow = FindLowestSequenceRecord(pending);
+
             return AuditChainVerificationResult.Failed(
                verifiedCount,
                lastSequence,
                lastHash,
-               record.Id,
-               AuditChainFailureReason.HashMismatch,
-               string.Create(CultureInfo.InvariantCulture, $"Tampering detected at sequence {record.ScopeSequence.Value}: digest mismatch."));
+               lowestOverflow.Id,
+               AuditChainFailureReason.SequenceGap,
+               string.Create(CultureInfo.InvariantCulture, $"Expected sequence {expectedSequence.Value}, found {lowestOverflow.ScopeSequence.Value}."));
          }
+      }
 
-         if (expectedCheckpoint is not null && record.ScopeSequence == expectedCheckpoint.UpToSequence)
-         {
-            if (!record.Hash.Equals(expectedCheckpoint.HeadHash))
-            {
-               return AuditChainVerificationResult.Failed(
-                  verifiedCount,
-                  lastSequence,
-                  lastHash,
-                  record.Id,
-                  AuditChainFailureReason.CheckpointMismatch,
-                  string.Create(CultureInfo.InvariantCulture, $"Digest at sequence {record.ScopeSequence.Value} does not match anchored checkpoint HeadHash."));
-            }
+      if (pending is { Count: > 0 })
+      {
+         var lowestPending = FindLowestSequenceRecord(pending);
 
-            checkpointMatched = true;
-         }
-
-         verifiedCount++;
-         lastSequence = record.ScopeSequence;
-         lastHash = record.Hash;
-         expectedPrevious = record.Hash;
-         expectedSequence = record.ScopeSequence.Next();
+         return AuditChainVerificationResult.Failed(
+            verifiedCount,
+            lastSequence,
+            lastHash,
+            lowestPending.Id,
+            AuditChainFailureReason.SequenceGap,
+            string.Create(CultureInfo.InvariantCulture, $"Expected sequence {expectedSequence.Value}, found {lowestPending.ScopeSequence.Value}."));
       }
 
       if (!checkpointMatched)
@@ -289,6 +320,100 @@ public static class AuditChainVerifier
       }
 
       return AuditChainVerificationResult.Valid(verifiedCount, lastSequence, lastHash);
+   }
+
+   private static AuditChainVerificationResult? VerifyNextRecord(
+      AuditRecord record,
+      IAuditHasher effectiveHasher,
+      AuditCheckpoint? expectedCheckpoint,
+      ref AuditScopeKey? expectedScope,
+      ref AuditSequenceNumber expectedSequence,
+      ref AuditHash expectedPrevious,
+      ref AuditSequenceNumber lastSequence,
+      ref AuditHash lastHash,
+      ref int verifiedCount,
+      ref bool checkpointMatched)
+   {
+      if (expectedScope.HasValue)
+      {
+         if (record.ScopeKey != expectedScope.Value)
+         {
+            return AuditChainVerificationResult.Failed(
+               verifiedCount,
+               lastSequence,
+               lastHash,
+               record.Id,
+               AuditChainFailureReason.CheckpointMismatch,
+               string.Create(CultureInfo.InvariantCulture, $"Record {record.Id.Value} belongs to scope '{record.ScopeKey}' instead of expected scope '{expectedScope.Value}'."));
+         }
+      }
+      else
+      {
+         expectedScope = record.ScopeKey;
+      }
+
+      if (record.PreviousHash.IsEmpty || !record.PreviousHash.Equals(expectedPrevious))
+      {
+         return AuditChainVerificationResult.Failed(
+            verifiedCount,
+            lastSequence,
+            lastHash,
+            record.Id,
+            AuditChainFailureReason.PreviousHashMismatch,
+            string.Create(CultureInfo.InvariantCulture, $"PreviousHash mismatch at sequence {record.ScopeSequence.Value}."));
+      }
+
+      var recomputed = effectiveHasher.ComputeRecordHash(record, record.ScopeSequence, record.PreviousHash);
+
+      if (!recomputed.Equals(record.Hash))
+      {
+         return AuditChainVerificationResult.Failed(
+            verifiedCount,
+            lastSequence,
+            lastHash,
+            record.Id,
+            AuditChainFailureReason.HashMismatch,
+            string.Create(CultureInfo.InvariantCulture, $"Tampering detected at sequence {record.ScopeSequence.Value}: digest mismatch."));
+      }
+
+      if (expectedCheckpoint is not null && record.ScopeSequence == expectedCheckpoint.UpToSequence)
+      {
+         if (!record.Hash.Equals(expectedCheckpoint.HeadHash))
+         {
+            return AuditChainVerificationResult.Failed(
+               verifiedCount,
+               lastSequence,
+               lastHash,
+               record.Id,
+               AuditChainFailureReason.CheckpointMismatch,
+               string.Create(CultureInfo.InvariantCulture, $"Digest at sequence {record.ScopeSequence.Value} does not match anchored checkpoint HeadHash."));
+         }
+
+         checkpointMatched = true;
+      }
+
+      verifiedCount++;
+      lastSequence = record.ScopeSequence;
+      lastHash = record.Hash;
+      expectedPrevious = record.Hash;
+      expectedSequence = record.ScopeSequence.Next();
+
+      return null;
+   }
+
+   private static AuditRecord FindLowestSequenceRecord(Dictionary<long, AuditRecord> pending)
+   {
+      AuditRecord? lowest = null;
+
+      foreach (var entry in pending)
+      {
+         if (lowest is null || entry.Key < lowest.ScopeSequence.Value)
+         {
+            lowest = entry.Value;
+         }
+      }
+
+      return lowest!;
    }
 
    private static void WriteSignedCheckpointPayload(

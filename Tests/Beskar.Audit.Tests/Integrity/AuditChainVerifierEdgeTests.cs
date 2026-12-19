@@ -2,6 +2,9 @@ using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Models;
 using Beskar.Audit.Contracts.Primitives;
 using Beskar.Audit.Integrity;
+using Beskar.Audit.Recording;
+using Beskar.Audit.Sinks.Memory;
+using Beskar.Audit.Tests.Helpers;
 
 namespace Beskar.Audit.Tests.Integrity;
 
@@ -295,5 +298,121 @@ public sealed class AuditChainVerifierEdgeTests
 
       await Assert.That(async () => await AuditChainVerifier.VerifyAsync(CancellingStream(cts.Token), ct: cts.Token))
          .Throws<OperationCanceledException>();
+   }
+
+   [Test]
+   public async Task VerifyAsyncSucceedsWhenRecordsArriveOutOfSequenceOrder()
+   {
+      var scope = new AuditScopeKey("tenant", "t-reorder");
+      var records = BuildChain(scope, 5);
+      using var hmac = new HmacAuditCheckpointSigner("secret-reorder", "k1");
+      var checkpoint = AuditChainVerifier.CreateCheckpoint(scope, new AuditSequenceNumber(5), records[4].Hash, hmac, signedAtUtc: BaseTime);
+
+      AuditRecord[] shuffled = [records[0], records[2], records[1], records[4], records[3]];
+
+      var result = await AuditChainVerifier.VerifyAsync(ToAsync(shuffled), checkpoint, hmac);
+
+      await Assert.That(result.IsValid).IsTrue();
+      await Assert.That(result.VerifiedCount).IsEqualTo(5);
+      await Assert.That(result.LastVerifiedSequence).IsEqualTo(new AuditSequenceNumber(5));
+      await Assert.That(result.HeadHash).IsEqualTo(records[4].Hash);
+   }
+
+   [Test]
+   public async Task VerifyAsyncSucceedsWhenQueryingFrozenClockOperationRecords()
+   {
+      var clock = new DeterministicTimeProvider(BaseTime);
+      var sink = new InMemoryAuditSink(hasher: Sha256AuditHasher.Instance);
+      var recorder = new AuditRecorder(
+         sink,
+         new AuditRecorderOptions
+         {
+            TimeProvider = clock,
+            HashChainMode = AuditHashChainMode.InRecorder
+         });
+
+      var scope = new AuditScopeKey("guild", "g-frozen");
+
+      await using (var op = recorder.BeginOperation("guild.batch", "guild", "g-frozen", "u-mod"))
+      {
+         await recorder.RecordRawAsync("guild.step.1", "guild", "g-frozen", "u-mod");
+         await recorder.RecordRawAsync("guild.step.2", "guild", "g-frozen", "u-mod");
+         await recorder.RecordRawAsync("guild.step.3", "guild", "g-frozen", "u-mod");
+      }
+
+      var result = await AuditChainVerifier.VerifyAsync(
+         sink.QueryAsync(new AuditQuery
+         {
+            ScopeType = scope.ScopeType,
+            ScopeId = scope.ScopeId,
+            SortDirection = AuditSortDirection.Ascending,
+            Limit = 0
+         }));
+
+      await Assert.That(result.IsValid).IsTrue();
+      await Assert.That(result.VerifiedCount).IsEqualTo(4);
+   }
+
+   [Test]
+   public async Task VerifyAsyncRejectsDuplicateBufferedSequence()
+   {
+      var scope = new AuditScopeKey("tenant", "t-dup");
+      var records = BuildChain(scope, 3);
+
+      AuditRecord[] duplicated = [records[0], records[2], records[2], records[1]];
+
+      var result = await AuditChainVerifier.VerifyAsync(ToAsync(duplicated));
+
+      await Assert.That(result.IsValid).IsFalse();
+      await Assert.That(result.FailureReason).IsEqualTo(AuditChainFailureReason.SequenceGap);
+      await Assert.That(result.FirstInvalidRecordId).IsEqualTo(records[2].Id);
+   }
+
+   [Test]
+   public async Task VerifyAsyncReportsLowestPendingRecordOnRealSequenceGap()
+   {
+      var scope = new AuditScopeKey("tenant", "t-gap");
+      var records = BuildChain(scope, 4);
+
+      AuditRecord[] gapped = [records[0], records[3], records[2]];
+
+      var result = await AuditChainVerifier.VerifyAsync(ToAsync(gapped));
+
+      await Assert.That(result.IsValid).IsFalse();
+      await Assert.That(result.FailureReason).IsEqualTo(AuditChainFailureReason.SequenceGap);
+      await Assert.That(result.VerifiedCount).IsEqualTo(1);
+      await Assert.That(result.FirstInvalidRecordId).IsEqualTo(records[2].Id);
+   }
+
+   [Test]
+   public async Task VerifyAsyncDetectsTamperedRecordInsideOutOfOrderWindow()
+   {
+      var scope = new AuditScopeKey("tenant", "t-tamper");
+      var records = BuildChain(scope, 3);
+
+      var tamperedThird = new AuditRecord
+      {
+         Id = records[2].Id,
+         OccurredAtUtc = records[2].OccurredAtUtc,
+         EventCode = records[2].EventCode,
+         EventVersion = records[2].EventVersion,
+         Category = records[2].Category,
+         Severity = records[2].Severity,
+         ScopeType = records[2].ScopeType,
+         ScopeId = records[2].ScopeId,
+         PayloadJson = "{\"i\":999}",
+         ScopeSequence = records[2].ScopeSequence,
+         PreviousHash = records[2].PreviousHash,
+         Hash = records[2].Hash
+      };
+
+      AuditRecord[] shuffledTampered = [records[0], tamperedThird, records[1]];
+
+      var result = await AuditChainVerifier.VerifyAsync(ToAsync(shuffledTampered));
+
+      await Assert.That(result.IsValid).IsFalse();
+      await Assert.That(result.FailureReason).IsEqualTo(AuditChainFailureReason.HashMismatch);
+      await Assert.That(result.VerifiedCount).IsEqualTo(2);
+      await Assert.That(result.FirstInvalidRecordId).IsEqualTo(tamperedThird.Id);
    }
 }
