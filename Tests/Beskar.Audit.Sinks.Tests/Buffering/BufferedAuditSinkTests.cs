@@ -460,4 +460,30 @@ public sealed class BufferedAuditSinkTests
 
       await Assert.That(inner.Count).IsEqualTo(1);
    }
+
+   [Test]
+   [Timeout(10_000)]
+   public async Task WriteBatchAsyncWithNullElementDoesNotEnqueuePrecedingRecords(CancellationToken ct)
+   {
+      var clock = new DeterministicTimeProvider();
+      var inner = new ScriptedAuditSink();
+
+      await using var sink = new BufferedAuditSink(
+         inner,
+         new BufferedAuditSinkOptions
+         {
+            BoundedCapacity = 16,
+            MaxBatchSize = 4,
+            FlushInterval = TimeSpan.FromMilliseconds(20)
+         });
+
+      var validRecord = TestRecordFactory.Create(clock.GetUtcNow(), eventCode: "buf.atomic.valid");
+
+      await Assert.That(async () => await sink.WriteBatchAsync([validRecord, null!], ct))
+         .Throws<ArgumentNullException>();
+
+      await sink.FlushAsync(ct);
+
+      await Assert.That(inner.Snapshot().Count).IsEqualTo(0);
+   }
 }

@@ -188,7 +188,7 @@ public sealed class LocalizationAndCatalogExecutionTests
    }
 
    [Test]
-   public async Task FormatRecordLocalizedFallbackWithAuditPropertyNameLeavesClrPlaceholderUnsubstituted()
+   public async Task FormatRecordLocalizedFallbackResolvesAuditPropertyNameClrPlaceholder()
    {
       using var keyStore = new InMemoryAuditSubjectKeyStore();
       var protector = new AesGcmAuditPersonalDataProtector(keyStore);
@@ -202,7 +202,7 @@ public sealed class LocalizationAndCatalogExecutionTests
 
       var fallbackFormatted = AuditEventCatalog.FormatRecordLocalized(record, static _ => null, protector);
 
-      await Assert.That(fallbackFormatted).IsEqualTo("User u-alias ({MemberEmail})");
+      await Assert.That(fallbackFormatted).IsEqualTo("User u-alias (alice@example.com)");
    }
 
    [Test]

@@ -559,6 +559,29 @@ public sealed class ShardedBufferedAuditSinkTests
 
    [Test]
    [Timeout(10_000)]
+   public async Task FlushAsyncFlushesSharedInnerSinkOnlyOnceAcrossAllShards(CancellationToken ct)
+   {
+      var clock = new DeterministicTimeProvider();
+      var inner = new ScriptedAuditSink();
+
+      await using var sharded = new ShardedBufferedAuditSink(
+         inner,
+         new ShardedBufferedAuditSinkOptions
+         {
+            ShardCount = 4,
+            MaxBatchSize = 4,
+            FlushInterval = TimeSpan.FromMilliseconds(20)
+         });
+
+      await sharded.WriteAsync(TestRecordFactory.Create(clock.GetUtcNow(), eventCode: "flush.once"), ct);
+      await sharded.FlushAsync(ct);
+
+      await Assert.That(inner.Snapshot().Count).IsEqualTo(1);
+      await Assert.That(inner.FlushCount).IsEqualTo(1);
+   }
+
+   [Test]
+   [Timeout(10_000)]
    public async Task DisposeAsyncRacingWithBlockedWaitWriterFailsBlockedWriterAndDrainsQueued(CancellationToken ct)
    {
       var clock = new DeterministicTimeProvider();
@@ -624,6 +647,33 @@ public sealed class ShardedBufferedAuditSinkTests
       await Assert.That(inner.Count).IsEqualTo(1);
       await Assert.That(async () => await sharded.WriteBatchAsync([TestRecordFactory.Create(clock.GetUtcNow())], ct))
          .Throws<ObjectDisposedException>();
+   }
+
+   [Test]
+   [Timeout(10_000)]
+   public async Task WriteBatchAsyncWithNullElementDoesNotEnqueuePrecedingRecords(CancellationToken ct)
+   {
+      var clock = new DeterministicTimeProvider();
+      var inner = new ScriptedAuditSink();
+
+      await using var sharded = new ShardedBufferedAuditSink(
+         inner,
+         new ShardedBufferedAuditSinkOptions
+         {
+            ShardCount = 2,
+            BoundedCapacityPerShard = 16,
+            MaxBatchSize = 4,
+            FlushInterval = TimeSpan.FromMilliseconds(20)
+         });
+
+      var validRecord = TestRecordFactory.Create(clock.GetUtcNow(), eventCode: "shard.atomic.valid");
+
+      await Assert.That(async () => await sharded.WriteBatchAsync([validRecord, null!], ct))
+         .Throws<ArgumentNullException>();
+
+      await sharded.FlushAsync(ct);
+
+      await Assert.That(inner.Snapshot().Count).IsEqualTo(0);
    }
 
    private static async Task<(string[] Codes, long Dropped)> RunSingleShardOverflowScenarioAsync(

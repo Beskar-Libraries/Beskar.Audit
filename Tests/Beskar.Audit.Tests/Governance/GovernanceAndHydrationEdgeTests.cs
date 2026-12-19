@@ -300,6 +300,39 @@ public sealed class GovernanceAndHydrationEdgeTests
    }
 
    [Test]
+   public async Task AuditBatchHydratorSkipsMalformedJsonPayloadsWhenExtractingPayloadFields()
+   {
+      var now = new DateTimeOffset(2026, 6, 15, 12, 0, 0, TimeSpan.Zero);
+      var malformedRecord = CreateRecord(
+         now,
+         actorId: null,
+         targetId: null,
+         payloadJson: "{not-valid-json");
+      var validRecord = CreateRecord(
+         now.AddSeconds(1),
+         actorId: null,
+         targetId: null,
+         payloadJson: "{\"targetUserId\":\"u-1\"}");
+
+      var userResolver = new DelegateEntityResolver("user", static ids =>
+         ids.ToDictionary(
+            id => id,
+            id => new AuditResolvedEntity { EntityType = "user", Id = id, DisplayName = "U:" + id },
+            StringComparer.Ordinal));
+
+      var hydrator = new AuditBatchHydrator(
+         resolvers: [userResolver],
+         extractors: [AuditEntityIdExtractors.PayloadField("user", "targetUserId")]);
+
+      var page = new AuditPage([malformedRecord, validRecord], null, false);
+      var hydrated = await hydrator.HydrateAsync(page);
+
+      await Assert.That(hydrated.Items.Count).IsEqualTo(2);
+      await Assert.That(hydrated.TryResolve("user", "u-1", out var resolved)).IsTrue();
+      await Assert.That(resolved!.DisplayName).IsEqualTo("U:u-1");
+   }
+
+   [Test]
    public async Task CachingEntityResolverExpiresPositiveTtlEvictsAtCapacityAndDeduplicatesIds()
    {
       var clock = new DeterministicTimeProvider();

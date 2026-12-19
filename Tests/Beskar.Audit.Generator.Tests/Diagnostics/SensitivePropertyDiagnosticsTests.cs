@@ -263,7 +263,7 @@ public sealed class SensitivePropertyDiagnosticsTests
    }
 
    [Test]
-   public async Task InheritedAndNullableNestedStructSensitivePropertiesCurrentlyDoNotReportBA0007()
+   public async Task InheritedUnprotectedSensitivePropertyReportsBA0007()
    {
       var result = GeneratorTestHarness.RunGenerator(
          """
@@ -271,25 +271,51 @@ public sealed class SensitivePropertyDiagnosticsTests
 
          namespace Sample;
 
-         public readonly record struct NestedSecretStruct(string Password);
-
-         public class BaseSensitiveModel
+         public class BaseCredentialModel
          {
-            public string ClientSecret { get; init; } = string.Empty;
+            public string Password { get; init; } = string.Empty;
          }
 
-         [AuditEvent("sec.inherited.nullablestruct")]
-         public sealed partial class DerivedSensitiveEvent : BaseSensitiveModel
+         [AuditEvent("sec.inherited.password")]
+         public sealed partial class DerivedCredentialEvent : BaseCredentialModel
          {
-            public NestedSecretStruct? OptionalNested { get; init; }
+            public string Action { get; init; } = string.Empty;
          }
          """);
 
       var warnings = result.GeneratorDiagnostics
-         .Where(static d => d.Id == AuditGenerator.UnprotectedSensitivePropertyId)
+         .Where(static d => d.Id == AuditGenerator.UnprotectedSensitivePropertyId && d.Severity == DiagnosticSeverity.Warning)
          .ToArray();
 
-      await Assert.That(warnings.Length).IsEqualTo(0);
+      await Assert.That(warnings.Length).IsEqualTo(1);
+      await Assert.That(warnings[0].GetMessage(CultureInfo.InvariantCulture)).Contains("Password");
+      await Assert.That(result.CompilationDiagnostics.Length).IsEqualTo(0);
+   }
+
+   [Test]
+   public async Task NullableNestedStructUnprotectedSensitivePropertyReportsBA0007()
+   {
+      var result = GeneratorTestHarness.RunGenerator(
+         """
+         using Beskar.Audit.Contracts.Attributes;
+
+         namespace Sample;
+
+         public readonly record struct NestedContactStruct(string Email);
+
+         [AuditEvent("sec.nullable.struct")]
+         public sealed partial class NullableContactEvent
+         {
+            public NestedContactStruct? Contact { get; init; }
+         }
+         """);
+
+      var warnings = result.GeneratorDiagnostics
+         .Where(static d => d.Id == AuditGenerator.UnprotectedSensitivePropertyId && d.Severity == DiagnosticSeverity.Warning)
+         .ToArray();
+
+      await Assert.That(warnings.Length).IsEqualTo(1);
+      await Assert.That(warnings[0].GetMessage(CultureInfo.InvariantCulture)).Contains("Email");
       await Assert.That(result.CompilationDiagnostics.Length).IsEqualTo(0);
    }
 }

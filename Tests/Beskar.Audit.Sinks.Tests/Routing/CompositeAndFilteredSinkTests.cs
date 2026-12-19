@@ -213,6 +213,20 @@ public sealed class CompositeAndFilteredSinkTests
    }
 
    [Test]
+   public async Task FilteredAuditSinkWriteBatchAsyncThrowsArgumentNullExceptionWhenBatchContainsNullElement()
+   {
+      var clock = new DeterministicTimeProvider();
+      var inner = new InMemoryAuditSink();
+      var filtered = new FilteredAuditSink(inner, AuditFilters.MinSeverity(AuditSeverity.Info));
+      var validRecord = TestRecordFactory.Create(clock.GetUtcNow(), eventCode: "filter.batch.valid", severity: AuditSeverity.Info);
+
+      await Assert.That(async () => await filtered.WriteBatchAsync([validRecord, null!]))
+         .Throws<ArgumentNullException>();
+
+      await Assert.That(inner.Count).IsEqualTo(0);
+   }
+
+   [Test]
    public async Task AuditFiltersValidateArgumentsHandleEmptyCombinatorsGlobalScopeAndCaseSensitivity()
    {
       await Assert.That(() => AuditFilters.Category(null!)).Throws<ArgumentNullException>();

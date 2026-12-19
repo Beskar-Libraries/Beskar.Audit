@@ -119,6 +119,15 @@ public sealed class AuditMqttWireCodecTests
    }
 
    [Test]
+   public async Task TryDeserializeRecordRejectsWhitespaceOnlyEventCode()
+   {
+      var ok = AuditMqttWireCodec.TryDeserializeRecord("""{"code":"   "}"""u8, out var record);
+
+      await Assert.That(ok).IsFalse();
+      await Assert.That(record).IsNull();
+   }
+
+   [Test]
    public async Task TryDeserializeRecordRejectsNonObjectRootsAndEmptyInputs()
    {
       await Assert.That(AuditMqttWireCodec.TryDeserializeRecord([] , out _)).IsFalse();

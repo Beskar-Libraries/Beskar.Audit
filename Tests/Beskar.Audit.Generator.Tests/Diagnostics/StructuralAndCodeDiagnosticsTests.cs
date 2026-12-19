@@ -403,7 +403,7 @@ public sealed class StructuralAndCodeDiagnosticsTests
    }
 
    [Test]
-   public async Task BaseAndDerivedDuplicateRoleCurrentlyDoesNotReportBA0004()
+   public async Task BaseAndDerivedDuplicateRoleReportsBA0004()
    {
       var result = GeneratorTestHarness.RunGenerator(
          """
@@ -425,10 +425,12 @@ public sealed class StructuralAndCodeDiagnosticsTests
          }
          """);
 
-      var errors = result.GeneratorDiagnostics.Where(static d => d.Id == AuditGenerator.MultipleRoleMarkersId).ToArray();
+      var errors = result.GeneratorDiagnostics
+         .Where(static d => d.Id == AuditGenerator.MultipleRoleMarkersId && d.Severity == DiagnosticSeverity.Error)
+         .ToArray();
 
-      await Assert.That(errors.Length).IsEqualTo(0);
-      await Assert.That(result.CompilationDiagnostics.Length).IsEqualTo(0);
+      await Assert.That(errors.Length).IsEqualTo(1);
+      await Assert.That(errors[0].GetMessage(CultureInfo.InvariantCulture)).Contains("AuditActor");
    }
 
    [Test]
@@ -520,7 +522,7 @@ public sealed class StructuralAndCodeDiagnosticsTests
    }
 
    [Test]
-   public async Task NestedDtoAndInheritedConflictingProtectionsCurrentlyDoNotReportBA0005()
+   public async Task InheritedConflictingProtectionAttributesReportBA0005()
    {
       var result = GeneratorTestHarness.RunGenerator(
          """
@@ -528,25 +530,48 @@ public sealed class StructuralAndCodeDiagnosticsTests
 
          namespace Sample;
 
-         public sealed record NestedConflictDto([AuditRedact, AuditHash] string Token);
-
          public class BaseConflictModel
          {
-            [AuditRedact, AuditPersonalData]
-            public string Secret { get; init; } = string.Empty;
+            [AuditRedact, AuditHash]
+            public string SecretToken { get; init; } = string.Empty;
          }
 
-         [AuditEvent("prot.nested.inherited")]
+         [AuditEvent("prot.inherited.conflict")]
          public sealed partial class DerivedConflictEvent : BaseConflictModel
          {
-            public NestedConflictDto? Nested { get; init; }
+            public string Action { get; init; } = string.Empty;
          }
          """);
 
-      var errors = result.GeneratorDiagnostics.Where(static d => d.Id == AuditGenerator.ConflictingProtectionAttributesId).ToArray();
+      var errors = result.GeneratorDiagnostics
+         .Where(static d => d.Id == AuditGenerator.ConflictingProtectionAttributesId && d.Severity == DiagnosticSeverity.Error)
+         .ToArray();
 
-      await Assert.That(errors.Length).IsEqualTo(0);
-      await Assert.That(result.CompilationDiagnostics.Length).IsEqualTo(0);
+      await Assert.That(errors.Length).IsEqualTo(1);
+      await Assert.That(errors[0].GetMessage(CultureInfo.InvariantCulture)).Contains("SecretToken");
+   }
+
+   [Test]
+   public async Task NestedDtoConflictingProtectionAttributesReportBA0005()
+   {
+      var result = GeneratorTestHarness.RunGenerator(
+         """
+         using Beskar.Audit.Contracts.Attributes;
+
+         namespace Sample;
+
+         public sealed record NestedConflictDto([AuditRedact, AuditPersonalData] string Email);
+
+         [AuditEvent("prot.nested.conflict")]
+         public sealed partial record OuterConflictEvent(NestedConflictDto? Nested);
+         """);
+
+      var errors = result.GeneratorDiagnostics
+         .Where(static d => d.Id == AuditGenerator.ConflictingProtectionAttributesId && d.Severity == DiagnosticSeverity.Error)
+         .ToArray();
+
+      await Assert.That(errors.Length).IsEqualTo(1);
+      await Assert.That(errors[0].GetMessage(CultureInfo.InvariantCulture)).Contains("Email");
    }
 
    [Test]

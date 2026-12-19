@@ -267,6 +267,28 @@ public sealed class BurstDeduplicatingAuditSinkTests
    }
 
    [Test]
+   public async Task WriteAsyncThrowsObjectDisposedExceptionAfterDisposeAsync()
+   {
+      var clock = new DeterministicTimeProvider();
+      var inner = new InMemoryAuditSink();
+
+      var sink = new BurstDeduplicatingAuditSink(
+         inner,
+         new BurstDeduplicatingAuditSinkOptions
+         {
+            Window = TimeSpan.FromSeconds(30),
+            TimeProvider = clock
+         });
+
+      await sink.DisposeAsync();
+
+      var record = TestRecordFactory.Create(clock.GetUtcNow(), eventCode: "after.dispose");
+
+      await Assert.That(async () => await sink.WriteAsync(record))
+         .Throws<ObjectDisposedException>();
+   }
+
+   [Test]
    public async Task DefaultKeyDiscriminatesAllIdentityFieldsAndNullVersusEmptyStrings()
    {
       var clock = new DeterministicTimeProvider();

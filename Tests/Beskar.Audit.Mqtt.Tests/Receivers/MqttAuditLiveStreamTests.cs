@@ -297,7 +297,7 @@ public sealed class MqttAuditLiveStreamTests
 
       await readerTask.WaitAsync(TimeSpan.FromSeconds(10), ct);
 
-      await Assert.That(rejectedEvent.Reason).IsEqualTo(MqttAuditRejectReason.MissingSignature);
+      await Assert.That(rejectedEvent.Reason).IsEqualTo(MqttAuditRejectReason.InvalidSignature);
       await Assert.That(received.Count).IsEqualTo(1);
       await Assert.That(received[0].EventCode).IsEqualTo("after.dup");
    }
@@ -490,5 +490,71 @@ public sealed class MqttAuditLiveStreamTests
       await using var liveStream = new MqttAuditLiveStream(client);
 
       await Assert.That(() => liveStream.Publish(null!)).Throws<ArgumentNullException>();
+   }
+
+   [Test]
+   [Timeout(10_000)]
+   public async Task ConstructorRejectsNullReceiverTopicConvention(CancellationToken ct)
+   {
+      await using var harness = await MqttTestHarness.StartMemoryAsync();
+      var client = await harness.ConnectClientAsync("live-null-conv");
+
+      await Assert.That(() => new MqttAuditLiveStream(
+         client,
+         receiverOptions: new MqttAuditReceiverOptions { TopicConvention = null! })).Throws<ArgumentException>();
+   }
+
+   [Test]
+   [Timeout(10_000)]
+   public async Task SubscribeAsyncIsolatesThrowingOnRejectedMessageCallback(CancellationToken ct)
+   {
+      await using var harness = await MqttTestHarness.StartMemoryAsync();
+      var publisher = await harness.ConnectClientAsync("live-throwcb-pub");
+      var subscriber = await harness.ConnectClientAsync("live-throwcb-sub");
+
+      var rejectedObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+      await using var liveStream = new MqttAuditLiveStream(
+         subscriber,
+         receiverOptions: new MqttAuditReceiverOptions
+         {
+            OnRejectedMessage = _ =>
+            {
+               rejectedObserved.TrySetResult();
+               throw new InvalidOperationException("callback failed");
+            }
+         });
+
+      var subReady = harness.WaitForSubscriptionAsync("beskar/audit/#", ct);
+      var received = new List<AuditRecord>();
+
+      var readerTask = Task.Run(async () =>
+      {
+         await foreach (var record in liveStream.SubscribeAsync(ct: ct))
+         {
+            received.Add(record);
+            break;
+         }
+      }, ct);
+
+      await subReady;
+
+      await publisher.PublishAsync(
+         PublishOptions.Create()
+            .WithTopic("beskar/audit/guild/g-42/sec/malformed")
+            .WithPayload("{corrupt")
+            .WithQualityOfService(QualityOfServiceType.AtLeastOnce)
+            .Build(),
+         ct);
+
+      await rejectedObserved.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+      using var sink = new MqttAuditSink(publisher);
+      await sink.WriteAsync(MqttTestHarness.CreateRecord(eventCode: "after.callback.throw"), ct);
+
+      await readerTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+      await Assert.That(received.Count).IsEqualTo(1);
+      await Assert.That(received[0].EventCode).IsEqualTo("after.callback.throw");
    }
 }

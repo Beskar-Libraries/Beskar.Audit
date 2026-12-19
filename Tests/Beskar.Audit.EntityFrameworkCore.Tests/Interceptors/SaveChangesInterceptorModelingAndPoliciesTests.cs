@@ -209,7 +209,7 @@ public sealed class SaveChangesInterceptorModelingAndPoliciesTests
    }
 
    [Test]
-   public async Task OwnedEntityChangesOnNonTrackedOwnedTypeDoNotCrashAndOwnerPropertiesStillAudit()
+   public async Task OwnedEntityPropertiesAndOwnedOnlyUpdatesAreAuditedOnOwner()
    {
       var clock = new DeterministicTimeProvider();
       var interceptor = new BeskarAuditSaveChangesInterceptor(
@@ -231,21 +231,50 @@ public sealed class SaveChangesInterceptorModelingAndPoliciesTests
          Id = "ord-owned",
          TenantId = "t-owned",
          ContactCode = new TrackedEmailCode("a@beskar.test"),
-         ShippingAddress = new OwnedAddress { Street = "Old Rd", City = "Keldabe" }
+         ShippingAddress = new OwnedAddress { Street = "123 Main", City = "Berlin" }
       };
 
       db.Orders.Add(order);
       await db.SaveChangesAsync();
 
+      var createdEntry = await db.Set<AuditEntryEntity>().SingleAsync();
+
+      await Assert.That(createdEntry.TargetId).IsEqualTo("ord-owned");
+      await Assert.That(createdEntry.EventCode).IsEqualTo("entity.trackedorderwithownedentity.created");
+      await Assert.That(createdEntry.PayloadJson).Contains("123 Main");
+      await Assert.That(createdEntry.PayloadJson).Contains("Berlin");
+
+      using var createDoc = JsonDocument.Parse(createdEntry.PayloadJson);
+      var createChanges = createDoc.RootElement.GetProperty("changes");
+
+      await Assert.That(TryFindChange(createChanges, "street", out var createdStreet)).IsTrue();
+      await Assert.That(createdStreet.GetProperty("before").ValueKind).IsEqualTo(JsonValueKind.Null);
+      await Assert.That(createdStreet.GetProperty("after").GetString()).IsEqualTo("123 Main");
+
+      await Assert.That(TryFindChange(createChanges, "city", out var createdCity)).IsTrue();
+      await Assert.That(createdCity.GetProperty("before").ValueKind).IsEqualTo(JsonValueKind.Null);
+      await Assert.That(createdCity.GetProperty("after").GetString()).IsEqualTo("Berlin");
+
       clock.Advance(TimeSpan.FromSeconds(2));
-      order.ShippingAddress.Street = "New Rd";
+      order.ShippingAddress.Street = "456 Side";
       await db.SaveChangesAsync();
 
-      var entries = await db.Set<AuditEntryEntity>().ToListAsync();
+      var entries = await db.Set<AuditEntryEntity>()
+         .OrderBy(e => e.OccurredAtUtcTicks)
+         .ToListAsync();
 
-      await Assert.That(entries.Count).IsEqualTo(1);
-      await Assert.That(entries[0].TargetId).IsEqualTo("ord-owned");
-      await Assert.That(entries[0].PayloadJson).DoesNotContain("Old Rd");
+      await Assert.That(entries.Count).IsEqualTo(2);
+      await Assert.That(entries[1].TargetId).IsEqualTo("ord-owned");
+      await Assert.That(entries[1].EventCode).IsEqualTo("entity.trackedorderwithownedentity.updated");
+
+      using var updateDoc = JsonDocument.Parse(entries[1].PayloadJson);
+      var updateChanges = updateDoc.RootElement.GetProperty("changes");
+
+      await Assert.That(TryFindChange(updateChanges, "street", out var updatedStreet)).IsTrue();
+      await Assert.That(updatedStreet.GetProperty("before").GetString()).IsEqualTo("123 Main");
+      await Assert.That(updatedStreet.GetProperty("after").GetString()).IsEqualTo("456 Side");
+      await Assert.That(TryFindChange(updateChanges, "city", out _)).IsFalse();
+      await Assert.That(updateDoc.RootElement.GetProperty("changedCount").GetInt32()).IsEqualTo(1);
    }
 
    [Test]
@@ -924,5 +953,35 @@ public sealed class SaveChangesInterceptorModelingAndPoliciesTests
 
       await Assert.That(entry.SubjectId).IsEqualTo("t-fb:k-fb");
       await Assert.That(entry.Category).IsEqualTo("tenant");
+   }
+
+   private static bool TryFindChange(JsonElement container, string leafPropertyName, out JsonElement change)
+   {
+      foreach (var property in container.EnumerateObject())
+      {
+         if (property.Value.ValueKind != JsonValueKind.Object)
+         {
+            continue;
+         }
+
+         if (property.Value.TryGetProperty("before", out _) && property.Value.TryGetProperty("after", out _))
+         {
+            if (property.Name.EndsWith(leafPropertyName, StringComparison.OrdinalIgnoreCase))
+            {
+               change = property.Value;
+               return true;
+            }
+
+            continue;
+         }
+
+         if (TryFindChange(property.Value, leafPropertyName, out change))
+         {
+            return true;
+         }
+      }
+
+      change = default;
+      return false;
    }
 }

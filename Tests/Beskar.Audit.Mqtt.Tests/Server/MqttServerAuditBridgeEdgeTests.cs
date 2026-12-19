@@ -341,7 +341,7 @@ public sealed class MqttServerAuditBridgeEdgeTests
       await Assert.That(dupExact.Success.ReasonCode).IsEqualTo(PubAckReasonCode.NotAuthorized);
       await Assert.That(dupMixed.Success.ReasonCode).IsEqualTo(PubAckReasonCode.NotAuthorized);
       await Assert.That(bridge.TotalRejectedMessages).IsEqualTo(2);
-      await Assert.That(rejections.All(static r => r.Reason == MqttAuditRejectReason.MissingSignature)).IsTrue();
+      await Assert.That(rejections.All(static r => r.Reason == MqttAuditRejectReason.InvalidSignature)).IsTrue();
       await Assert.That(serverStore.Count).IsEqualTo(0);
    }
 

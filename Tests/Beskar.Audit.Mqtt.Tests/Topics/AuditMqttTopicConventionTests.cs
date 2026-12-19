@@ -87,6 +87,13 @@ public sealed class AuditMqttTopicConventionTests
    }
 
    [Test]
+   public async Task ConstructorRejectsWhitespacePrefixWrappedInSlashes()
+   {
+      await Assert.That(() => new AuditMqttTopicConvention("/   /")).Throws<ArgumentException>();
+      await Assert.That(() => new AuditMqttTopicConvention("/\t/")).Throws<ArgumentException>();
+   }
+
+   [Test]
    public async Task FormatTopicUsesFallbacksForBlankCategoryAndEventCodeAndTrimsSegments()
    {
       var convention = AuditMqttTopicConvention.Default;

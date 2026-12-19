@@ -1,4 +1,5 @@
 using Beskar.Audit.Context;
+using Beskar.Audit.Contracts.Interfaces;
 using Beskar.Audit.Contracts.Models;
 using Beskar.Audit.Recording;
 using Beskar.Audit.Sinks.Memory;
@@ -76,6 +77,34 @@ public sealed class AmbientContextAndOperationConcurrencyTests
    }
 
    [Test]
+   public async Task AuditAmbientContextDisposedInAsyncHelperClearsCallerScope()
+   {
+      var guard = AuditAmbientContext.Push(actorId: "u-temp", traceId: "t-temp");
+
+      await Assert.That(AuditAmbientContext.HasActiveScope).IsTrue();
+
+      await DisposeScopeAsync(guard);
+
+      await Assert.That(AuditAmbientContext.HasActiveScope).IsFalse();
+      await Assert.That(AuditAmbientContext.Current.ActorId).IsNull();
+      await Assert.That(AuditAmbientContext.Current.TraceId).IsNull();
+
+      using (AuditAmbientContext.Push(traceId: "t-next"))
+      {
+         await Assert.That(AuditAmbientContext.Current.ActorId).IsNull();
+         await Assert.That(AuditAmbientContext.Current.TraceId).IsEqualTo("t-next");
+      }
+
+      await Assert.That(AuditAmbientContext.HasActiveScope).IsFalse();
+
+      static async Task DisposeScopeAsync(IDisposable scope)
+      {
+         await Task.Yield();
+         scope.Dispose();
+      }
+   }
+
+   [Test]
    public async Task AuditOperationScopeCountsParallelChildRecordingsAccurately()
    {
       const int childCount = 24;
@@ -149,6 +178,31 @@ public sealed class AmbientContextAndOperationConcurrencyTests
       for (var i = 1; i < summaries.Length; i++)
       {
          await Assert.That(summaries[i].OperationId).IsEqualTo(expectedId);
+      }
+   }
+
+   [Test]
+   public async Task AuditOperationScopeCompletedInAsyncHelperClearsCallerActiveOperation()
+   {
+      var sink = new InMemoryAuditSink();
+      var recorder = new AuditRecorder(sink, new AuditRecorderOptions { TimeProvider = new SteppingTimeProvider() });
+      var op = recorder.BeginOperation("job.run", "tenant", "t-1");
+
+      await Assert.That(AuditOperationScope.Current).IsNotNull();
+      await Assert.That(AuditOperationScope.Current!.OperationId).IsEqualTo(op.OperationId);
+
+      await CompleteOperationAsync(op);
+
+      await Assert.That(AuditOperationScope.Current).IsNull();
+
+      var subsequent = await recorder.RecordRawAsync("job.followup", "tenant", "t-1");
+
+      await Assert.That(subsequent.OperationId).IsNull();
+
+      static async Task CompleteOperationAsync(IAuditOperationScope operation)
+      {
+         await Task.Yield();
+         await operation.CompleteAsync().ConfigureAwait(false);
       }
    }
 }

@@ -718,6 +718,28 @@ public sealed class ResilientAuditSinkTests
    }
 
    [Test]
+   public async Task ReplayFallbackAsyncThrowsObjectDisposedExceptionAfterDisposeEvenWithoutFallbackWal()
+   {
+      var syncSink = new ResilientAuditSink(
+         new ScriptedAuditSink(),
+         new ResilientAuditSinkOptions { FallbackWalDirectory = null });
+
+      syncSink.Dispose();
+
+      await Assert.That(async () => await syncSink.ReplayFallbackAsync())
+         .Throws<ObjectDisposedException>();
+
+      var asyncSink = new ResilientAuditSink(
+         new ScriptedAuditSink(),
+         new ResilientAuditSinkOptions { FallbackWalDirectory = null });
+
+      await asyncSink.DisposeAsync();
+
+      await Assert.That(async () => await asyncSink.ReplayFallbackAsync())
+         .Throws<ObjectDisposedException>();
+   }
+
+   [Test]
    public async Task CallbacksReceiveExactSinkNameAttemptNumberAndExceptionInstance()
    {
       var tempWal = CreateTempDir();

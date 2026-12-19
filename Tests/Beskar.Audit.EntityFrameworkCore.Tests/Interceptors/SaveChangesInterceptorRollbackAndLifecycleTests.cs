@@ -785,6 +785,10 @@ public sealed class SaveChangesInterceptorRollbackAndLifecycleTests
       await using var loserDb = new RichInterceptorDbContext(options);
 
       var loserHead = await loserDb.Set<AuditScopeHeadEntity>().SingleAsync(h => h.ScopeKey == "client:race-scope");
+      var originalLoserHash = loserHead.LastHash;
+      var originalLoserUpdatedTicks = loserHead.UpdatedAtUtcTicks;
+
+      await Assert.That(loserHead.LastSequence).IsEqualTo(1L);
       await Assert.That(loserHead.Version).IsEqualTo(1L);
 
       clock.Advance(TimeSpan.FromSeconds(5));
@@ -808,9 +812,102 @@ public sealed class SaveChangesInterceptorRollbackAndLifecycleTests
 
       await Assert.That(async () => await loserDb.SaveChangesAsync()).Throws<DbUpdateConcurrencyException>();
 
+      var trackedLoserHeads = loserDb.ChangeTracker.Entries<AuditScopeHeadEntity>().ToList();
+
+      await Assert.That(loserDb.ChangeTracker.Entries<AuditEntryEntity>().Count()).IsEqualTo(0);
+      await Assert.That(loserDb.ChangeTracker.Entries<AuditOutboxEntity>().Count()).IsEqualTo(0);
+      await Assert.That(trackedLoserHeads.Count).IsEqualTo(1);
+      await Assert.That(trackedLoserHeads[0].Entity.LastSequence).IsEqualTo(1L);
+      await Assert.That(trackedLoserHeads[0].Entity.LastHash).IsEqualTo(originalLoserHash);
+      await Assert.That(trackedLoserHeads[0].Entity.UpdatedAtUtcTicks).IsEqualTo(originalLoserUpdatedTicks);
+      await Assert.That(trackedLoserHeads[0].Entity.Version).IsEqualTo(1L);
+      await Assert.That(trackedLoserHeads[0].State).IsEqualTo(EntityState.Unchanged);
+
       await using var verifyDb = new RichInterceptorDbContext(options);
       var reader = new EfCoreAuditReader<RichInterceptorDbContext>(verifyDb, hasher, clock);
       var verification = await reader.VerifyChainAsync(new AuditScopeKey("client", "race-scope"));
+
+      await Assert.That(verification.IsValid).IsTrue();
+      await Assert.That(verification.VerifiedCount).IsEqualTo(2);
+      await Assert.That(await verifyDb.Clients.CountAsync()).IsEqualTo(2);
+      await Assert.That(await verifyDb.Set<AuditEntryEntity>().CountAsync()).IsEqualTo(2);
+      await Assert.That(await verifyDb.Set<AuditOutboxEntity>().CountAsync()).IsEqualTo(2);
+   }
+
+   [Test]
+   public async Task ConcurrentScopeHeadRaceSyncThrowsDbUpdateConcurrencyExceptionAndPreservesWinnerChain()
+   {
+      var clock = new DeterministicTimeProvider();
+      var hasher = Sha256AuditHasher.Instance;
+      var interceptor = CreateChainedOutboxInterceptor(clock, hasher);
+
+      await using var sharedDb = await SharedSqliteDatabase.CreateAsync();
+
+      var options = new DbContextOptionsBuilder<RichInterceptorDbContext>()
+         .UseSqlite(sharedDb.ConnectionString)
+         .AddInterceptors(interceptor)
+         .Options;
+
+      await using (var init = new RichInterceptorDbContext(options))
+      {
+         await init.Database.EnsureCreatedAsync();
+
+         init.Clients.Add(new ClientAssignedTrackedEntity
+         {
+            Id = "race-sync-seed",
+            ScopeName = "race-scope-sync",
+            Slug = "race-sync-seed-slug",
+            Title = "Seed Sync"
+         });
+
+         init.SaveChanges();
+      }
+
+      await using var winnerDb = new RichInterceptorDbContext(options);
+      await using var loserDb = new RichInterceptorDbContext(options);
+
+      var loserHead = await loserDb.Set<AuditScopeHeadEntity>().SingleAsync(h => h.ScopeKey == "client:race-scope-sync");
+      var originalLoserHash = loserHead.LastHash;
+      var originalLoserUpdatedTicks = loserHead.UpdatedAtUtcTicks;
+
+      await Assert.That(loserHead.LastSequence).IsEqualTo(1L);
+      await Assert.That(loserHead.Version).IsEqualTo(1L);
+
+      clock.Advance(TimeSpan.FromSeconds(5));
+      winnerDb.Clients.Add(new ClientAssignedTrackedEntity
+      {
+         Id = "race-sync-win",
+         ScopeName = "race-scope-sync",
+         Slug = "race-sync-win-slug",
+         Title = "Winner Sync"
+      });
+      winnerDb.SaveChanges();
+
+      clock.Advance(TimeSpan.FromSeconds(5));
+      loserDb.Clients.Add(new ClientAssignedTrackedEntity
+      {
+         Id = "race-sync-lose",
+         ScopeName = "race-scope-sync",
+         Slug = "race-sync-lose-slug",
+         Title = "Loser Sync"
+      });
+
+      await Assert.That(() => loserDb.SaveChanges()).Throws<DbUpdateConcurrencyException>();
+
+      var trackedLoserHeads = loserDb.ChangeTracker.Entries<AuditScopeHeadEntity>().ToList();
+
+      await Assert.That(loserDb.ChangeTracker.Entries<AuditEntryEntity>().Count()).IsEqualTo(0);
+      await Assert.That(loserDb.ChangeTracker.Entries<AuditOutboxEntity>().Count()).IsEqualTo(0);
+      await Assert.That(trackedLoserHeads.Count).IsEqualTo(1);
+      await Assert.That(trackedLoserHeads[0].Entity.LastSequence).IsEqualTo(1L);
+      await Assert.That(trackedLoserHeads[0].Entity.LastHash).IsEqualTo(originalLoserHash);
+      await Assert.That(trackedLoserHeads[0].Entity.UpdatedAtUtcTicks).IsEqualTo(originalLoserUpdatedTicks);
+      await Assert.That(trackedLoserHeads[0].Entity.Version).IsEqualTo(1L);
+      await Assert.That(trackedLoserHeads[0].State).IsEqualTo(EntityState.Unchanged);
+
+      await using var verifyDb = new RichInterceptorDbContext(options);
+      var reader = new EfCoreAuditReader<RichInterceptorDbContext>(verifyDb, hasher, clock);
+      var verification = await reader.VerifyChainAsync(new AuditScopeKey("client", "race-scope-sync"));
 
       await Assert.That(verification.IsValid).IsTrue();
       await Assert.That(verification.VerifiedCount).IsEqualTo(2);

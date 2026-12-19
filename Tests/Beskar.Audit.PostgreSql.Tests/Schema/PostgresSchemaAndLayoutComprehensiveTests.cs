@@ -175,19 +175,29 @@ public sealed class PostgresSchemaAndLayoutComprehensiveTests
    }
 
    [Test]
-   public async Task BuildCreateMonthlyPartitionSqlRejectsOutOfRangeDatesAndYear9999Month12Overflow()
+   public async Task BuildCreateMonthlyPartitionSqlRejectsOutOfRangeDates()
    {
       await Assert.That(() => PostgresAuditSchemaSql.BuildCreateMonthlyPartitionSql(0, 1)).Throws<ArgumentOutOfRangeException>();
       await Assert.That(() => PostgresAuditSchemaSql.BuildCreateMonthlyPartitionSql(10000, 1)).Throws<ArgumentOutOfRangeException>();
       await Assert.That(() => PostgresAuditSchemaSql.BuildCreateMonthlyPartitionSql(2026, 0)).Throws<ArgumentOutOfRangeException>();
       await Assert.That(() => PostgresAuditSchemaSql.BuildCreateMonthlyPartitionSql(2026, 13)).Throws<ArgumentOutOfRangeException>();
-      await Assert.That(() => PostgresAuditSchemaSql.BuildCreateMonthlyPartitionSql(9999, 12)).Throws<ArgumentOutOfRangeException>();
 
       var nov9999 = PostgresAuditSchemaSql.BuildCreateMonthlyPartitionSql(9999, 11);
       var expectedStart = new DateTimeOffset(9999, 11, 1, 0, 0, 0, TimeSpan.Zero).UtcTicks;
       var expectedEnd = new DateTimeOffset(9999, 12, 1, 0, 0, 0, TimeSpan.Zero).UtcTicks;
 
       await Assert.That(nov9999).Contains($"FROM ({expectedStart.ToString(CultureInfo.InvariantCulture)}) TO ({expectedEnd.ToString(CultureInfo.InvariantCulture)})");
+   }
+
+   [Test]
+   public async Task BuildCreateMonthlyPartitionSqlHandlesMaxYearDecemberWithoutOverflow()
+   {
+      var dec9999 = PostgresAuditSchemaSql.BuildCreateMonthlyPartitionSql(9999, 12);
+      var expectedStart = new DateTimeOffset(9999, 12, 1, 0, 0, 0, TimeSpan.Zero).UtcTicks;
+
+      await Assert.That(dec9999).Contains("CREATE TABLE IF NOT EXISTS");
+      await Assert.That(dec9999).Contains("\"AuditLogs_9999_12\"");
+      await Assert.That(dec9999).Contains($"FROM ({expectedStart.ToString(CultureInfo.InvariantCulture)})");
    }
 
    [Test]

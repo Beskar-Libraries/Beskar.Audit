@@ -246,8 +246,8 @@ public sealed class MqttAuditClientExtensionsTests
 
       var reasons = rejected.Select(static r => r.Reason).ToArray();
 
-      await Assert.That(reasons).Contains(MqttAuditRejectReason.InvalidSignature);
-      await Assert.That(reasons).Contains(MqttAuditRejectReason.MissingSignature);
+      await Assert.That(reasons.Length).IsEqualTo(2);
+      await Assert.That(reasons.All(static r => r == MqttAuditRejectReason.InvalidSignature)).IsTrue();
       await Assert.That(received.Count).IsEqualTo(1);
       await Assert.That(received[0].EventCode).IsEqualTo("real.good");
    }

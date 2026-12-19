@@ -75,6 +75,27 @@ public sealed class WebhookAuditSinkTests
    }
 
    [Test]
+   public async Task VerifySignatureRejectsTimestampAtInt64MinValueSkewWithoutThrowing()
+   {
+      var clock = new DeterministicTimeProvider();
+      var secret = "extreme-skew-secret";
+      var payload = "{\"code\":\"ev.skew\"}\n"u8.ToArray();
+      var nowSeconds = clock.GetUtcNow().ToUnixTimeSeconds();
+      var craftedTimestamp = unchecked(nowSeconds - long.MinValue).ToString(CultureInfo.InvariantCulture);
+      var signature = ComputeSignature(secret, craftedTimestamp, payload);
+
+      var isValid = WebhookAuditSink.VerifySignature(
+         payload,
+         craftedTimestamp,
+         signature,
+         secret,
+         TimeSpan.FromMinutes(5),
+         clock);
+
+      await Assert.That(isValid).IsFalse();
+   }
+
+   [Test]
    public async Task VerifySignatureThreeArgVerifiesTimestampLessSignature()
    {
       var secret = "timestamp-less-secret";
@@ -429,6 +450,21 @@ public sealed class WebhookAuditSinkTests
          .Throws<HttpRequestException>();
 
       await Assert.That(exception!.StatusCode).IsEqualTo(HttpStatusCode.InternalServerError);
+   }
+
+   [Test]
+   public async Task WriteBatchAsyncThrowsArgumentNullExceptionWhenBatchContainsNullElement()
+   {
+      var clock = new DeterministicTimeProvider();
+      using var handler = new CapturingHttpMessageHandler(HttpStatusCode.OK);
+      using var client = new HttpClient(handler);
+      using var sink = new WebhookAuditSink(new Uri("https://siem.example.test/null-element"), "secret", client);
+      var validRecord = TestRecordFactory.Create(clock.GetUtcNow(), eventCode: "wh.batch.valid");
+
+      await Assert.That(async () => await sink.WriteBatchAsync([validRecord, null!]))
+         .Throws<ArgumentNullException>();
+
+      await Assert.That(handler.Requests.Count).IsEqualTo(0);
    }
 
    [Test]

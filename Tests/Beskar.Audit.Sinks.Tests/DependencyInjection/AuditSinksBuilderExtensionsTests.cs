@@ -58,6 +58,23 @@ public sealed class AuditSinksBuilderExtensionsTests
    }
 
    [Test]
+   public async Task SecondAddInMemorySinkWithRegisterAsReaderTrueRegistersReaderInterfacesWhenFirstDidNot()
+   {
+      var services = new ServiceCollection();
+
+      services.AddBeskarAudit()
+         .AddInMemorySink(maxRecords: 100, registerAsReader: false)
+         .AddInMemorySink(maxRecords: 50, registerAsReader: true);
+
+      await using var provider = services.BuildServiceProvider();
+
+      await Assert.That(provider.GetServices<IAuditSink>().Count()).IsEqualTo(2);
+      await Assert.That(provider.GetService<IAuditReader>()).IsNotNull();
+      await Assert.That(provider.GetService<IAuditPurgeable>()).IsNotNull();
+      await Assert.That(provider.GetService<IAuditCheckpointStore>()).IsNotNull();
+   }
+
+   [Test]
    public async Task AddFileSinkWithConfigureActionAndRegisterAsReaderTrueWiresAllInterfacesAndOptions()
    {
       var tempDir = Path.Combine(Path.GetTempPath(), "beskar-audit-sinks-" + Guid.NewGuid().ToString("N"));
@@ -103,6 +120,39 @@ public sealed class AuditSinksBuilderExtensionsTests
          if (Directory.Exists(tempDir))
          {
             Directory.Delete(tempDir, recursive: true);
+         }
+      }
+   }
+
+   [Test]
+   public async Task SecondAddFileSinkRegistersAdditionalFlushableSink()
+   {
+      var dirA = Path.Combine(Path.GetTempPath(), "beskar-audit-sinks-a-" + Guid.NewGuid().ToString("N"));
+      var dirB = Path.Combine(Path.GetTempPath(), "beskar-audit-sinks-b-" + Guid.NewGuid().ToString("N"));
+
+      try
+      {
+         var services = new ServiceCollection();
+
+         services.AddBeskarAudit()
+            .AddFileSink(dirA)
+            .AddFileSink(dirB);
+
+         await using var provider = services.BuildServiceProvider();
+
+         await Assert.That(provider.GetServices<IAuditSink>().Count()).IsEqualTo(2);
+         await Assert.That(provider.GetServices<IAuditFlushableSink>().Count()).IsEqualTo(2);
+      }
+      finally
+      {
+         if (Directory.Exists(dirA))
+         {
+            Directory.Delete(dirA, recursive: true);
+         }
+
+         if (Directory.Exists(dirB))
+         {
+            Directory.Delete(dirB, recursive: true);
          }
       }
    }

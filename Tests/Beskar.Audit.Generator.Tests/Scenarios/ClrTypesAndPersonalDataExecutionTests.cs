@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Primitives;
@@ -120,11 +121,11 @@ public sealed class ClrTypesAndPersonalDataExecutionTests
       await Assert.That(restored.FlagsEnumVal).IsEqualTo(AuditFlagOptions.Read | AuditFlagOptions.Admin);
       await Assert.That(restored.UlongEnumVal).IsEqualTo(UlongBackedEnum.BeyondInt64Max);
       await Assert.That(restored.RawBytes).IsEquivalentTo([(byte)0, (byte)1, (byte)127, (byte)255]);
-      await Assert.That(record.PayloadJson).Contains($"AuditRecordId: {recordId.Value}");
-      await Assert.That(record.PayloadJson).Contains($"AuditOperationId: {operationId.Value}");
-      await Assert.That(restored.RecordIdVal).IsEqualTo(default(AuditRecordId));
-      await Assert.That(restored.OperationIdVal).IsEqualTo(default(AuditOperationId));
-      await Assert.That(restored.NullableRecordId).IsNull();
+      await Assert.That(restored.RecordIdVal).IsEqualTo(recordId);
+      await Assert.That(restored.OperationIdVal).IsEqualTo(operationId);
+      await Assert.That(restored.NullableRecordId).IsEqualTo(nullableRecordId);
+      await Assert.That(record.PayloadJson).Contains($"\"recordIdVal\":\"{recordId.ToString(null, CultureInfo.InvariantCulture)}\"");
+      await Assert.That(record.PayloadJson).Contains($"\"operationIdVal\":\"{operationId.ToString(null, CultureInfo.InvariantCulture)}\"");
    }
 
    [Test]
@@ -256,7 +257,7 @@ public sealed class ClrTypesAndPersonalDataExecutionTests
       await Assert.That(record.PayloadJson).DoesNotContain("sensitive-name");
       await Assert.That(record.PayloadJson).DoesNotContain("1990");
       await Assert.That(record.PayloadJson).DoesNotContain(guid.ToString());
-      await Assert.That(record.PayloadJson).DoesNotContain(recordId.ToString());
+      await Assert.That(record.PayloadJson).DoesNotContain(recordId.ToString(null, CultureInfo.InvariantCulture));
 
       await Assert.That(record.TryReadPayload<AllPersonalDataTypesEvent>(out var decrypted, protector: protector)).IsTrue();
       await Assert.That(decrypted.PiiString).IsEqualTo("sensitive-name");
@@ -281,7 +282,7 @@ public sealed class ClrTypesAndPersonalDataExecutionTests
       await Assert.That(decrypted.PiiTimeOnly).IsEqualTo(new TimeOnly(17, 45, 12));
       await Assert.That(decrypted.PiiEnum).IsEqualTo(StandardPlainEnum.Pending);
       await Assert.That(decrypted.PiiTag).IsEqualTo(new CustomTagId("pii-tag-7"));
-      await Assert.That(decrypted.PiiRecordId).IsEqualTo(default(AuditRecordId));
+      await Assert.That(decrypted.PiiRecordId).IsEqualTo(recordId);
 
       keyStore.ShredSubject("gdpr-user-1");
 

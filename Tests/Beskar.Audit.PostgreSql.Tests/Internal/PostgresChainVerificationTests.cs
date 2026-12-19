@@ -66,6 +66,31 @@ public sealed class PostgresChainVerificationTests
    }
 
    [Test]
+   public async Task VerifyRangeAsyncSevenArgOverloadRejectsMismatchedRecordScopeWithoutCheckpoint()
+   {
+      var hasher = Sha256AuditHasher.Instance;
+      var expectedScope = new AuditScopeKey("guild", "g-1");
+      var actualScope = new AuditScopeKey("guild", "g-2");
+
+      var r1 = CreateHashedRecord(BaseUtc, "ev.1", actualScope, AuditSequenceNumber.First, AuditHash.Genesis, hasher);
+      var r2 = CreateHashedRecord(BaseUtc.AddSeconds(1), "ev.2", actualScope, new AuditSequenceNumber(2), r1.Hash, hasher);
+
+      var result = await PostgresChainVerificationHelper.VerifyRangeAsync(
+         expectedScope,
+         ToAsync([r1, r2]),
+         AuditSequenceNumber.First,
+         AuditHash.Genesis,
+         expectedCheckpoint: null,
+         checkpointVerifier: null,
+         hasher);
+
+      await Assert.That(result.IsValid).IsFalse();
+      await Assert.That(result.FailureReason).IsEqualTo(AuditChainFailureReason.CheckpointMismatch);
+      await Assert.That(result.FirstInvalidRecordId).IsEqualTo(r1.Id);
+      await Assert.That(result.VerifiedCount).IsEqualTo(0);
+   }
+
+   [Test]
    public async Task VerifyRangeAsyncPrecedingRangeCheckpointAnchorMatchesAndVerifiesDeltaRecords()
    {
       var hasher = Sha256AuditHasher.Instance;

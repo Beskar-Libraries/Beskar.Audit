@@ -533,6 +533,8 @@ public sealed class MqttAuditClientReceiverTests
       await validArrived.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
 
       await Assert.That(receiver.TotalRejectedMessages).IsEqualTo(2);
+      await Assert.That(rejected.Count).IsEqualTo(2);
+      await Assert.That(rejected.All(static r => r.Reason == MqttAuditRejectReason.InvalidSignature)).IsTrue();
       await Assert.That(accepted.Count).IsEqualTo(1);
       await Assert.That(accepted.TryPeek(out var rec) && rec.EventCode == "clean.after.dup").IsTrue();
    }

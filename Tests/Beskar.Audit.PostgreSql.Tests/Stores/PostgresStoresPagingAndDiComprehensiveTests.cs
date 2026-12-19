@@ -369,6 +369,30 @@ public sealed class PostgresStoresPagingAndDiComprehensiveTests
    }
 
    [Test]
+   public async Task MixingExplicitDataSourceAndConnectionStringCopySinkOverloadsResolvesLastConcreteSink()
+   {
+      await using var explicitDataSource = NpgsqlDataSource.Create("Host=127.0.0.1;Database=beskar_mix_explicit");
+
+      var services = new ServiceCollection();
+      services.AddBeskarAudit()
+         .AddPostgresCopySink(explicitDataSource, o => o.EntriesTableName = "logs_explicit", registerAsReader: false)
+         .AddPostgresCopySink("Host=127.0.0.1;Database=beskar_mix_conn", o => o.EntriesTableName = "logs_conn", registerAsReader: false);
+
+      await using var provider = services.BuildServiceProvider(new ServiceProviderOptions
+      {
+         ValidateScopes = true,
+         ValidateOnBuild = true
+      });
+
+      var sinks = provider.GetServices<IAuditSink>().OfType<PostgresCopyAuditSink>().ToArray();
+      var concrete = provider.GetRequiredService<PostgresCopyAuditSink>();
+
+      await Assert.That(sinks.Length).IsEqualTo(2);
+      await Assert.That(ReferenceEquals(concrete, sinks[^1])).IsTrue();
+      await Assert.That(concrete.CopyCommand).Contains("\"logs_conn\"");
+   }
+
+   [Test]
    public async Task AuditReaderVerifyRangeFromCheckpointRejectsInvalidEcdsaStartCheckpointOffline()
    {
       await using var dataSource = NpgsqlDataSource.Create("Host=127.0.0.1;Port=1;Database=beskar_offline");

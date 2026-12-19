@@ -1,11 +1,8 @@
 using System.Globalization;
-using System.Text;
 using Beskar.Audit.Contracts.Enums;
-using Beskar.Audit.Contracts.Interfaces;
 using Beskar.Audit.Generated;
 using Beskar.Audit.Generator.Tests.Helpers;
 using Beskar.Audit.Recording;
-using Beskar.Audit.Security;
 using Beskar.Audit.Sinks.Memory;
 using Microsoft.CodeAnalysis;
 
@@ -206,66 +203,112 @@ public sealed class RecorderExtensionsAndCodegenTests
    }
 
    [Test]
-   public async Task ZeroTemplateEventDoesNotEmitCultureInfoFormatMessageOverload()
-   {
-      var result = GeneratorTestHarness.RunGenerator(
-         """
-         using Beskar.Audit.Contracts.Attributes;
-
-         namespace OverloadCheck;
-
-         [AuditEvent("check.notpl")]
-         public readonly partial record struct NoTplEvent(string Actor);
-
-         [AuditEvent("check.withtpl", Template = "{Actor}")]
-         public readonly partial record struct WithTplEvent(string Actor);
-         """);
-
-      await Assert.That(result.CompilationDiagnostics.Length).IsEqualTo(0);
-      await Assert.That(result.GeneratedSources["OverloadCheck_NoTplEvent.AuditEvent.g.cs"]).DoesNotContain("CultureInfo? culture");
-      await Assert.That(result.GeneratedSources["OverloadCheck_WithTplEvent.AuditEvent.g.cs"]).Contains("CultureInfo? culture");
-   }
-
-   [Test]
-   public async Task NonRecordPrimaryConstructorCamelCaseParameterAttributesAreCurrentlyIgnoredDueToOrdinalMatch()
+   public async Task ZeroTemplateEventSupportsCultureInfoFormatMessageOverload()
    {
       const string source =
          """
+         using System.Globalization;
          using Beskar.Audit.Contracts.Attributes;
+         using Beskar.Audit.Security;
 
-         namespace PrimaryCtorBug;
+         namespace CultureFormatOverload;
 
-         [AuditEvent("bug.primary.casing")]
-         public sealed partial class CamelCasePrimaryCtorEvent([AuditActor] string actorId, [AuditRedact] string token)
+         [AuditEvent("check.notpl")]
+         public readonly partial record struct UntemplatedEvent(string Actor);
+
+         public static class UntemplatedEventDriver
          {
-            public string ActorId { get; } = actorId;
-            public string Token { get; } = token;
+            public static string? FormatWithCulture(string actor)
+            {
+               var ev = new UntemplatedEvent(actor);
+               return ev.FormatMessage(CultureInfo.InvariantCulture, DefaultAuditRedactor.Instance);
+            }
          }
          """;
 
-      var result = GeneratorTestHarness.RunGenerator(source);
+      using var compiled = CompiledGeneratedAssembly.Compile(source);
 
-      await Assert.That(result.CompilationDiagnostics.Length).IsEqualTo(0);
+      await Assert.That(compiled.RunResult.CompilationDiagnostics.Length).IsEqualTo(0);
 
-      var generated = result.GeneratedSources["PrimaryCtorBug_CamelCasePrimaryCtorEvent.AuditEvent.g.cs"];
+      var driverType = compiled.GetRequiredType("CultureFormatOverload.UntemplatedEventDriver");
+      var formatted = (string?)driverType.GetMethod("FormatWithCulture")!.Invoke(null, ["alice"]);
 
-      await Assert.That(generated).Contains("new global::Beskar.Audit.Contracts.Primitives.AuditEventMetadata(null, null, null, null, null)");
-      await Assert.That(generated).Contains("writer.WriteString(\"token\", this.Token);");
+      await Assert.That(formatted).IsNull();
    }
 
    [Test]
-   public async Task FormattableParsableStringUnderNonInvariantCultureCurrentlyUsesAmbientToString()
+   public async Task NonRecordPrimaryConstructorCamelCaseParameterAttributesApplyToMetadataAndRedaction()
+   {
+      const string source =
+         """
+         using System.IO;
+         using System.Text;
+         using System.Text.Json;
+         using Beskar.Audit.Contracts.Attributes;
+         using Beskar.Audit.Security;
+
+         namespace PrimaryConstructorAttributes;
+
+         [AuditEvent("auth.session.created")]
+         public sealed partial class SessionCreatedEvent(
+            [AuditActor] string actorId,
+            [AuditRedact] string secretToken)
+         {
+            public string ActorId { get; } = actorId;
+            public string SecretToken { get; } = secretToken;
+         }
+
+         public static class SessionCreatedDriver
+         {
+            public static (string? ActorId, string PayloadJson) Execute(string actorId, string secretToken)
+            {
+               var ev = new SessionCreatedEvent(actorId, secretToken);
+               var metadata = ev.ExtractMetadata();
+
+               using var stream = new MemoryStream();
+               using (var writer = new Utf8JsonWriter(stream))
+               {
+                  writer.WriteStartObject();
+                  ev.WritePayloadJson(writer, DefaultAuditRedactor.Instance, null);
+                  writer.WriteEndObject();
+               }
+
+               return (metadata.ActorId, Encoding.UTF8.GetString(stream.ToArray()));
+            }
+         }
+         """;
+
+      using var compiled = CompiledGeneratedAssembly.Compile(source);
+
+      await Assert.That(compiled.RunResult.CompilationDiagnostics.Length).IsEqualTo(0);
+
+      var driverType = compiled.GetRequiredType("PrimaryConstructorAttributes.SessionCreatedDriver");
+      var (actorId, payloadJson) = ((string? ActorId, string PayloadJson))driverType
+         .GetMethod("Execute")!
+         .Invoke(null, ["u-1", "plain-secret-value"])!;
+
+      await Assert.That(actorId).IsEqualTo("u-1");
+      await Assert.That(payloadJson).DoesNotContain("plain-secret-value");
+      await Assert.That(payloadJson).Contains("\"secretToken\":\"***\"");
+   }
+
+   [Test]
+   public async Task FormattableParsablePropertyRoundTripsInvariantlyUnderNonInvariantCulture()
    {
       const string source =
          """
          using System;
          using System.Diagnostics.CodeAnalysis;
          using System.Globalization;
+         using System.IO;
+         using System.Text;
+         using System.Text.Json;
          using Beskar.Audit.Contracts.Attributes;
+         using Beskar.Audit.Security;
 
-         namespace CultureBug;
+         namespace CultureFormatting;
 
-         public readonly record struct CultureAmount(decimal Value) : IParsable<CultureAmount>, ISpanFormattable
+         public readonly record struct CultureAmount(decimal Value) : IParsable<CultureAmount>, IFormattable
          {
             public static CultureAmount Parse(string s, IFormatProvider? provider)
                => new(decimal.Parse(s, NumberStyles.Number, provider));
@@ -287,43 +330,52 @@ public sealed class RecorderExtensionsAndCodegenTests
 
             public string ToString(string? format, IFormatProvider? formatProvider)
                => Value.ToString(format, formatProvider);
-
-            public bool TryFormat(Span<char> destination, out int charsWritten, ReadOnlySpan<char> format, IFormatProvider? provider)
-               => Value.TryFormat(destination, out charsWritten, format, provider);
          }
 
-         [AuditEvent("bug.culture.amount")]
+         [AuditEvent("billing.culture.amount")]
          public readonly partial record struct CultureAmountEvent(CultureAmount Amount);
+
+         public static class CultureAmountRoundTripDriver
+         {
+            public static (string Json, bool ReadOk, decimal RestoredValue) RoundTrip(decimal input)
+            {
+               var ev = new CultureAmountEvent(new CultureAmount(input));
+
+               using var stream = new MemoryStream();
+               using (var writer = new Utf8JsonWriter(stream))
+               {
+                  writer.WriteStartObject();
+                  ev.WritePayloadJson(writer, DefaultAuditRedactor.Instance, null);
+                  writer.WriteEndObject();
+               }
+
+               var bytes = stream.ToArray();
+               var json = Encoding.UTF8.GetString(bytes);
+               var ok = CultureAmountEvent.TryReadPayloadJson(bytes, out var restored, null);
+
+               return (json, ok, restored.Amount.Value);
+            }
+         }
          """;
 
       using var compiled = CompiledGeneratedAssembly.Compile(source);
-      var amountType = compiled.GetRequiredType("CultureBug.CultureAmount");
-      var eventType = compiled.GetRequiredType("CultureBug.CultureAmountEvent");
 
-      var generated = compiled.RunResult.GeneratedSources["CultureBug_CultureAmountEvent.AuditEvent.g.cs"];
+      await Assert.That(compiled.RunResult.CompilationDiagnostics.Length).IsEqualTo(0);
 
-      await Assert.That(generated).Contains("this.Amount.ToString()");
-
+      var driverType = compiled.GetRequiredType("CultureFormatting.CultureAmountRoundTripDriver");
+      var roundTripMethod = driverType.GetMethod("RoundTrip")!;
       var previousCulture = CultureInfo.CurrentCulture;
 
       try
       {
          CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("de-DE");
 
-         var amount = Activator.CreateInstance(amountType, 12.50m)!;
-         var ev = Activator.CreateInstance(eventType, amount)!;
+         var (json, readOk, restoredValue) = ((string Json, bool ReadOk, decimal RestoredValue))roundTripMethod
+            .Invoke(null, [12.50m])!;
 
-         using var stream = new MemoryStream();
-         using (var writer = new System.Text.Json.Utf8JsonWriter(stream))
-         {
-            writer.WriteStartObject();
-            eventType.GetMethod("WritePayloadJson")!.Invoke(ev, [writer, DefaultAuditRedactor.Instance, null]);
-            writer.WriteEndObject();
-         }
-
-         var json = Encoding.UTF8.GetString(stream.ToArray());
-
-         await Assert.That(json).Contains("12,50");
+         await Assert.That(json).Contains("\"amount\":\"12.50\"");
+         await Assert.That(readOk).IsTrue();
+         await Assert.That(restoredValue).IsEqualTo(12.50m);
       }
       finally
       {
@@ -332,49 +384,86 @@ public sealed class RecorderExtensionsAndCodegenTests
    }
 
    [Test]
-   public async Task PositionalEventWithRequiredExtraPropertyCurrentlyProducesCompilationErrorInRecorderExtensions()
+   public async Task PositionalEventWithRequiredBodyPropertyCompilesWithoutErrors()
    {
       var result = GeneratorTestHarness.RunGenerator(
          """
          using Beskar.Audit.Contracts.Attributes;
 
-         namespace ReqPosBug;
+         namespace PositionalRequired;
 
-         [AuditEvent("bug.req.positional")]
-         public sealed partial record PositionalWithRequiredEvent(string Id)
+         [AuditEvent("orders.cancelled")]
+         public sealed partial class OrderCancelledEvent(string orderId)
          {
-            public required string Extra { get; init; }
+            public string OrderId { get; } = orderId;
+
+            public required string Reason { get; init; }
          }
          """);
 
-      await Assert.That(result.CompilationDiagnostics.Any(static d => d.Id == "CS9035")).IsTrue();
+      await Assert.That(result.GeneratorDiagnostics.Where(static d => d.Severity == DiagnosticSeverity.Error).ToArray().Length).IsEqualTo(0);
+      await Assert.That(string.Join(" | ", result.CompilationDiagnostics.Select(static d => $"{d.Id}: {d.GetMessage(CultureInfo.InvariantCulture)}"))).IsEqualTo(string.Empty);
    }
 
    [Test]
-   public async Task ReadonlyStructWithExplicitNonPrimaryConstructorCurrentlyDropsPropertiesOnTryReadPayloadJson()
+   public async Task ReadonlyStructWithExplicitParameterizedConstructorRoundTripsPayload()
    {
       const string source =
          """
+         using System.IO;
+         using System.Text.Json;
          using Beskar.Audit.Contracts.Attributes;
+         using Beskar.Audit.Security;
 
-         namespace StructCtorBug;
+         namespace ExplicitStructCtor;
 
-         [AuditEvent("bug.struct.explicitctor")]
-         public readonly partial struct ExplicitCtorStructEvent
+         [AuditEvent("inventory.batch.counted")]
+         public readonly partial struct BatchCountedEvent
          {
-            public string Actor { get; }
+            public string ActorId { get; }
 
-            public ExplicitCtorStructEvent(string actor)
-               => Actor = actor;
+            public int Count { get; }
+
+            public BatchCountedEvent(string actorId, int count)
+            {
+               ActorId = actorId;
+               Count = count;
+            }
+         }
+
+         public static class BatchCountedRoundTripDriver
+         {
+            public static (bool ReadOk, string? ActorId, int Count) RoundTrip(string actorId, int count)
+            {
+               var ev = new BatchCountedEvent(actorId, count);
+
+               using var stream = new MemoryStream();
+               using (var writer = new Utf8JsonWriter(stream))
+               {
+                  writer.WriteStartObject();
+                  ev.WritePayloadJson(writer, DefaultAuditRedactor.Instance, null);
+                  writer.WriteEndObject();
+               }
+
+               var ok = BatchCountedEvent.TryReadPayloadJson(stream.ToArray(), out var restored, null);
+
+               return (ok, restored.ActorId, restored.Count);
+            }
          }
          """;
 
       using var compiled = CompiledGeneratedAssembly.Compile(source);
-      var eventType = compiled.GetRequiredType("StructCtorBug.ExplicitCtorStructEvent");
-      var generated = compiled.RunResult.GeneratedSources["StructCtorBug_ExplicitCtorStructEvent.AuditEvent.g.cs"];
 
-      await Assert.That(generated).Contains("value = new ExplicitCtorStructEvent {  };");
-      await Assert.That(eventType).IsNotNull();
+      await Assert.That(compiled.RunResult.CompilationDiagnostics.Length).IsEqualTo(0);
+
+      var driverType = compiled.GetRequiredType("ExplicitStructCtor.BatchCountedRoundTripDriver");
+      var (readOk, actorId, count) = ((bool ReadOk, string? ActorId, int Count))driverType
+         .GetMethod("RoundTrip")!
+         .Invoke(null, ["u-1", 7])!;
+
+      await Assert.That(readOk).IsTrue();
+      await Assert.That(actorId).IsEqualTo("u-1");
+      await Assert.That(count).IsEqualTo(7);
    }
 
    [Test]
