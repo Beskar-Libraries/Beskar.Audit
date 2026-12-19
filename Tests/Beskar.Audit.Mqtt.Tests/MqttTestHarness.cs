@@ -96,12 +96,54 @@ internal sealed class MqttTestHarness : IAsyncDisposable
       return client;
    }
 
+   public async Task ReconnectClientAsync(
+      IMqttClient client,
+      string clientId,
+      MqttProtocolVersion protocolVersion = MqttProtocolVersion.V50)
+   {
+      if (client.IsConnected)
+      {
+         await client.DisconnectAsync(new DisconnectOptions());
+      }
+
+      var connectOptions = new ConnectOptionsBuilder(_endPoint)
+         .WithClientId(clientId)
+         .WithProtocolVersion(protocolVersion)
+         .WithCleanSession(true)
+         .WithTimeout(TimeSpan.FromSeconds(5))
+         .Build();
+
+      var result = await client.ConnectAsync(connectOptions);
+
+      if (result.Failed)
+      {
+         throw new InvalidOperationException($"Client '{clientId}' failed to reconnect: {result.Error.Detail}");
+      }
+   }
+
    public Task WaitForSubscriptionAsync(string expectedTopicFilter, CancellationToken ct = default)
    {
       var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
       IDisposable? token = null;
 
       token = Server.Events.OnSubscribe.Add((ctx, _) =>
+      {
+         if (string.Equals(ctx.TopicFilter, expectedTopicFilter, StringComparison.Ordinal))
+         {
+            token?.Dispose();
+            tcs.TrySetResult();
+         }
+      });
+
+      return tcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+   }
+
+   public Task WaitForUnsubscriptionAsync(string expectedTopicFilter, CancellationToken ct = default)
+   {
+      var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+      IDisposable? token = null;
+
+      token = Server.Events.OnUnsubscribe.Add((ctx, _) =>
       {
          if (string.Equals(ctx.TopicFilter, expectedTopicFilter, StringComparison.Ordinal))
          {
