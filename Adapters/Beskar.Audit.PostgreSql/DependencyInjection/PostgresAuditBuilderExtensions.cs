@@ -32,8 +32,7 @@ public static class PostgresAuditBuilderExtensions
             provider.GetRequiredService<NpgsqlDataSource>(),
             options));
 
-         builder.Services.TryAddSingleton(static provider =>
-            provider.GetServices<IAuditSink>().OfType<PostgresCopyAuditSink>().Last());
+         RegisterLastConcreteCopySink(builder.Services);
 
          if (registerAsReader)
          {
@@ -65,8 +64,7 @@ public static class PostgresAuditBuilderExtensions
             provider.GetRequiredKeyedService<NpgsqlDataSource>(dataSourceKey),
             options));
 
-         builder.Services.TryAddSingleton(static provider =>
-            provider.GetServices<IAuditSink>().OfType<PostgresCopyAuditSink>().Last());
+         RegisterLastConcreteCopySink(builder.Services);
 
          if (registerAsReader)
          {
@@ -98,7 +96,7 @@ public static class PostgresAuditBuilderExtensions
          var sink = new PostgresCopyAuditSink(dataSource, options);
 
          builder.Services.AddSingleton<IAuditSink>(sink);
-         builder.Services.Replace(ServiceDescriptor.Singleton(sink));
+         RegisterLastConcreteCopySink(builder.Services);
 
          if (registerAsReader)
          {
@@ -146,6 +144,12 @@ public static class PostgresAuditBuilderExtensions
       configure?.Invoke(options);
 
       return options;
+   }
+
+   private static void RegisterLastConcreteCopySink(IServiceCollection services)
+   {
+      services.Replace(ServiceDescriptor.Singleton<PostgresCopyAuditSink>(static provider =>
+         provider.GetServices<IAuditSink>().OfType<PostgresCopyAuditSink>().Last()));
    }
 
    private static void RegisterReaderFromDi(IServiceCollection services, PostgresAuditSchemaOptions options)

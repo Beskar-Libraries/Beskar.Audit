@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Primitives;
@@ -250,18 +251,22 @@ public sealed class PayloadReaderAndMetadataExecutionTests
    [Test]
    public async Task NonStringRolePropertiesFormatInvariantlyInMetadata()
    {
-      var orgId = Guid.Parse("00112233-4455-6677-8899-aabbccddeeff");
+      var orgId = Guid.Parse("00112233-4455-6677-8899-aabbccddeeff", CultureInfo.InvariantCulture);
       var targetId = AuditRecordId.NewId();
       var subjectId = AuditOperationId.NewId();
       var ev = new NonStringRoleEvent(orgId, 4200, targetId, subjectId);
 
+      var expectedOrgId = orgId.ToString("D", CultureInfo.InvariantCulture);
+      var expectedTargetId = targetId.ToString(null, CultureInfo.InvariantCulture);
+      var expectedSubjectId = subjectId.ToString(null, CultureInfo.InvariantCulture);
+
       var meta = ev.ExtractMetadata();
 
       await Assert.That(meta.ScopeType).IsEqualTo("org");
-      await Assert.That(meta.ScopeId).IsEqualTo(orgId.ToString());
+      await Assert.That(meta.ScopeId).IsEqualTo(expectedOrgId);
       await Assert.That(meta.ActorId).IsEqualTo("4200");
-      await Assert.That(meta.TargetId).IsEqualTo(targetId.ToString());
-      await Assert.That(meta.SubjectId).IsEqualTo(subjectId.ToString());
+      await Assert.That(meta.TargetId).IsEqualTo(expectedTargetId);
+      await Assert.That(meta.SubjectId).IsEqualTo(expectedSubjectId);
 
       var recorder = new AuditRecorder(
          new InMemoryAuditSink(),
@@ -269,9 +274,9 @@ public sealed class PayloadReaderAndMetadataExecutionTests
 
       var record = await recorder.RecordAsync(in ev);
 
-      await Assert.That(record.ScopeId).IsEqualTo(orgId.ToString());
+      await Assert.That(record.ScopeId).IsEqualTo(expectedOrgId);
       await Assert.That(record.ActorId).IsEqualTo("4200");
-      await Assert.That(record.TargetId).IsEqualTo(targetId.ToString());
-      await Assert.That(record.SubjectId).IsEqualTo(subjectId.ToString());
+      await Assert.That(record.TargetId).IsEqualTo(expectedTargetId);
+      await Assert.That(record.SubjectId).IsEqualTo(expectedSubjectId);
    }
 }

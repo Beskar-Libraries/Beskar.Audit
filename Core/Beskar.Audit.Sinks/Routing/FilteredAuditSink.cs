@@ -31,6 +31,11 @@ public sealed class FilteredAuditSink(
          return ValueTask.CompletedTask;
       }
 
+      for (var i = 0; i < records.Count; i++)
+      {
+         ArgumentNullException.ThrowIfNull(records[i]);
+      }
+
       List<AuditRecord>? filtered = null;
       var matchedCount = 0;
       var skippedAny = false;

@@ -23,6 +23,8 @@ internal sealed class AuditShardState(
 
    public CancellationTokenSource WakeCts { get; set; } = new();
 
+   public bool WakeCtsDisposed { get; set; }
+
    public TaskCompletionSource ProgressSignal { get; set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
    public long EnqueuedCount;

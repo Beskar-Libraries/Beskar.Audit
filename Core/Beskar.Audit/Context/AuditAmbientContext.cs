@@ -10,10 +10,10 @@ public static class AuditAmbientContext
    private static readonly AsyncLocal<AuditAmbientScopeNode?> CurrentNode = new();
 
    /// <summary>Gets the active ambient context data for the current asynchronous flow.</summary>
-   public static AuditContextData Current => CurrentNode.Value?.Data ?? default;
+   public static AuditContextData Current => GetActiveNode()?.Data ?? default;
 
    /// <summary>Gets whether at least one ambient audit scope is currently active.</summary>
-   public static bool HasActiveScope => CurrentNode.Value is not null;
+   public static bool HasActiveScope => GetActiveNode() is not null;
 
    /// <summary>Pushes a nested ambient scope overriding any non-null fields until the returned guard is disposed.</summary>
    public static IDisposable Push(
@@ -42,7 +42,7 @@ public static class AuditAmbientContext
    /// <summary>Pushes a nested ambient scope merging non-null fields from <paramref name="overrides"/> with the current context.</summary>
    public static IDisposable Push(in AuditContextData overrides)
    {
-      var parent = CurrentNode.Value;
+      var parent = GetActiveNode();
       var previous = parent?.Data ?? default;
 
       var merged = new AuditContextData
@@ -64,13 +64,25 @@ public static class AuditAmbientContext
 
    internal static void UnwindDisposedScopes()
    {
-      var current = CurrentNode.Value;
+      var head = CurrentNode.Value;
+      var active = GetActiveNode(head);
 
-      while (current is not null && current.IsDisposed)
+      if (!ReferenceEquals(active, head))
       {
-         current = current.Parent;
+         CurrentNode.Value = active;
+      }
+   }
+
+   private static AuditAmbientScopeNode? GetActiveNode()
+      => GetActiveNode(CurrentNode.Value);
+
+   private static AuditAmbientScopeNode? GetActiveNode(AuditAmbientScopeNode? node)
+   {
+      while (node is not null && node.IsDisposed)
+      {
+         node = node.Parent;
       }
 
-      CurrentNode.Value = current;
+      return node;
    }
 }

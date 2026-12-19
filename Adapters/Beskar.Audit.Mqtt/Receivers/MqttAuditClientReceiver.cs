@@ -244,13 +244,19 @@ public sealed class MqttAuditClientReceiver : IAsyncDisposable
 
       if (_hmacKey is not null)
       {
-         if (!AuditMqttSignature.TryGetUserPropertyValue(message.UserProperties, _signatureHeaderUtf8, out var signatureBytes))
+         if (!AuditMqttSignature.TryGetUserPropertyValue(
+            message.UserProperties,
+            _signatureHeaderUtf8,
+            out var signatureBytes,
+            out var isDuplicateSignature))
          {
             Reject(
                context,
-               MqttAuditRejectReason.MissingSignature,
+               isDuplicateSignature ? MqttAuditRejectReason.InvalidSignature : MqttAuditRejectReason.MissingSignature,
                PubAckReasonCode.NotAuthorized,
-               "Incoming MQTT audit message is missing the required HMAC signature header.");
+               isDuplicateSignature
+                  ? "Incoming MQTT audit message contained duplicate HMAC signature headers."
+                  : "Incoming MQTT audit message is missing the required HMAC signature header.");
             return;
          }
 

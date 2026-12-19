@@ -7,6 +7,7 @@ internal sealed record AuditTypeKindSpec(
    bool IsNullableValue,
    bool IsReferenceType,
    string UnderlyingFqn,
+   bool IsFormattable,
    AuditTypeKindSpec? ElementKind,
    string? ElementTypeFqn,
    SequenceArray<AuditPropertySpec> NestedProperties,
@@ -17,12 +18,14 @@ internal sealed record AuditTypeKindSpec(
       AuditPropertyTypeKind kind,
       bool isNullableValue,
       bool isReferenceType,
-      string underlyingFqn)
+      string underlyingFqn,
+      bool isFormattable = false)
       => new(
          kind,
          isNullableValue,
          isReferenceType,
          underlyingFqn,
+         isFormattable,
          ElementKind: null,
          ElementTypeFqn: null,
          NestedProperties: [],

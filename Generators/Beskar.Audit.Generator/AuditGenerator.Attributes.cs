@@ -94,7 +94,7 @@ public sealed partial class AuditGenerator
 
          for (var i = 0; i < parameters.Length; i++)
          {
-            if (string.Equals(parameters[i].Name, property.Name, StringComparison.Ordinal))
+            if (string.Equals(parameters[i].Name, property.Name, StringComparison.OrdinalIgnoreCase))
             {
                return FindAttribute(parameters[i].GetAttributes(), attributeName);
             }

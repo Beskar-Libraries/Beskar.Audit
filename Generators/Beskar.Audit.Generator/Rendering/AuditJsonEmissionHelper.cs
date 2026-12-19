@@ -416,7 +416,14 @@ internal static class AuditJsonEmissionHelper
             break;
 
          default:
-            writer.WriteLineInterpolated($"writer.WriteString({propLiteral}, {expr}.ToString());");
+            if (kind.IsFormattable)
+            {
+               writer.WriteLineInterpolated($"writer.WriteString({propLiteral}, __FormatInvariant({expr}));");
+            }
+            else
+            {
+               writer.WriteLineInterpolated($"writer.WriteString({propLiteral}, {expr}.ToString());");
+            }
             break;
       }
    }
@@ -566,7 +573,14 @@ internal static class AuditJsonEmissionHelper
          }
 
          default:
-            writer.WriteLineInterpolated($"writer.WriteStringValue({expr}.ToString());");
+            if (kind.IsFormattable)
+            {
+               writer.WriteLineInterpolated($"writer.WriteStringValue(__FormatInvariant({expr}));");
+            }
+            else
+            {
+               writer.WriteLineInterpolated($"writer.WriteStringValue({expr}.ToString());");
+            }
             break;
       }
    }

@@ -17,7 +17,7 @@ public sealed class AuditOperationScope : IAuditOperationScope
 {
    private static readonly AsyncLocal<AuditOperationScope?> ActiveOperation = new();
 
-   internal static AuditOperationScope? Current => ActiveOperation.Value;
+   internal static AuditOperationScope? Current => GetActiveOperation();
 
    private readonly IAuditRecorder _recorder;
    private readonly AuditOperationScope? _parent;
@@ -63,6 +63,8 @@ public sealed class AuditOperationScope : IAuditOperationScope
    /// <summary>Optional actor identifier inherited by child audit entries recorded within this scope.</summary>
    public string? ActorId => _actorId;
 
+   private bool IsCompleted => Volatile.Read(ref _completionTask) is not null;
+
    internal AuditOperationScope(
       IAuditRecorder recorder,
       string operationName,
@@ -79,7 +81,7 @@ public sealed class AuditOperationScope : IAuditOperationScope
       ArgumentException.ThrowIfNullOrWhiteSpace(operationName);
 
       _recorder = recorder;
-      _parent = ActiveOperation.Value;
+      _parent = GetActiveOperation();
       _actorId = actorId;
       _targetId = targetId;
       _category = category;
@@ -200,10 +202,10 @@ public sealed class AuditOperationScope : IAuditOperationScope
          detailsSnapshot = _details.Count == 0 ? [] : [.. _details];
 
          tcs = new TaskCompletionSource<AuditOperationSummary>(TaskCreationOptions.RunContinuationsAsynchronously);
-         _completionTask = tcs.Task;
+         Volatile.Write(ref _completionTask, tcs.Task);
       }
 
-      ActiveOperation.Value = _parent;
+      UnwindCompletedOperations();
       _ambientGuard.Dispose();
 
       _ = ExecuteCompletionAsync(tcs, duration, childCount, finalStatus, failureReason, detailsSnapshot, ct);
@@ -350,6 +352,30 @@ public sealed class AuditOperationScope : IAuditOperationScope
       }
 
       return summary;
+   }
+
+   private static AuditOperationScope? GetActiveOperation()
+      => GetActiveOperation(ActiveOperation.Value);
+
+   private static AuditOperationScope? GetActiveOperation(AuditOperationScope? scope)
+   {
+      while (scope is not null && scope.IsCompleted)
+      {
+         scope = scope._parent;
+      }
+
+      return scope;
+   }
+
+   private static void UnwindCompletedOperations()
+   {
+      var head = ActiveOperation.Value;
+      var active = GetActiveOperation(head);
+
+      if (!ReferenceEquals(active, head))
+      {
+         ActiveOperation.Value = active;
+      }
    }
 
    private string BuildSummaryMessage(

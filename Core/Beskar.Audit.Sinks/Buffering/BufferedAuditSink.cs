@@ -20,6 +20,7 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
    private readonly Task _workerTask;
 
    private CancellationTokenSource _wakeCts = new();
+   private bool _wakeCtsDisposed;
    private TaskCompletionSource _progressSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
    private long _enqueuedCount;
    private long _processedCount;
@@ -82,8 +83,12 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
 
       for (var i = 0; i < records.Count; i++)
       {
-         var record = records[i] ?? throw new ArgumentNullException(nameof(records));
-         await WriteAsync(record, ct).ConfigureAwait(false);
+         ArgumentNullException.ThrowIfNull(records[i]);
+      }
+
+      for (var i = 0; i < records.Count; i++)
+      {
+         await WriteAsync(records[i], ct).ConfigureAwait(false);
       }
    }
 
@@ -118,7 +123,11 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
             }
 
             waitTask = _progressSignal.Task;
-            _wakeCts.Cancel();
+
+            if (!_wakeCtsDisposed && !_wakeCts.IsCancellationRequested)
+            {
+               _wakeCts.Cancel();
+            }
          }
 
          await waitTask.WaitAsync(ct).ConfigureAwait(false);
@@ -170,6 +179,7 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
 
          using (_flushGate.EnterScope())
          {
+            _wakeCtsDisposed = true;
             _wakeCts.Dispose();
          }
       }
@@ -281,7 +291,7 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
    {
       using (_flushGate.EnterScope())
       {
-         return _wakeCts.Token;
+         return _wakeCtsDisposed ? CancellationToken.None : _wakeCts.Token;
       }
    }
 
@@ -289,7 +299,7 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
    {
       using (_flushGate.EnterScope())
       {
-         if (Volatile.Read(ref _disposed) == 0 && !_wakeCts.IsCancellationRequested)
+         if (!_wakeCtsDisposed && !_wakeCts.IsCancellationRequested)
          {
             _wakeCts.Cancel();
          }
@@ -300,7 +310,7 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
    {
       using (_flushGate.EnterScope())
       {
-         if (Volatile.Read(ref _disposed) == 0 && _wakeCts.IsCancellationRequested)
+         if (!_wakeCtsDisposed && _wakeCts.IsCancellationRequested)
          {
             _wakeCts.Dispose();
             _wakeCts = new CancellationTokenSource();

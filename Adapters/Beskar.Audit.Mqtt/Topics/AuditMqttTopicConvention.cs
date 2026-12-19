@@ -244,9 +244,21 @@ public sealed class AuditMqttTopicConvention
    {
       ArgumentException.ThrowIfNullOrWhiteSpace(topicPrefix);
 
-      var trimmed = topicPrefix.AsSpan().Trim().Trim('/');
+      var trimmed = topicPrefix.AsSpan();
 
-      if (trimmed.IsEmpty)
+      while (!trimmed.IsEmpty)
+      {
+         var next = trimmed.Trim().Trim('/');
+
+         if (next.Length == trimmed.Length)
+         {
+            break;
+         }
+
+         trimmed = next;
+      }
+
+      if (trimmed.IsEmpty || trimmed.IsWhiteSpace())
       {
          throw new ArgumentException("TopicPrefix must contain at least one non-slash character.", nameof(topicPrefix));
       }

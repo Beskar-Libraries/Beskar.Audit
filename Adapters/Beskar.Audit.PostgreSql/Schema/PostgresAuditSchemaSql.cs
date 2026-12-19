@@ -116,12 +116,20 @@ public static class PostgresAuditSchemaSql
       string parentTableName = "AuditLogs",
       string? schema = null)
    {
-      var start = new DateTimeOffset(year, month, 1, 0, 0, 0, TimeSpan.Zero);
-      var end = start.AddMonths(1);
       var partitionName = GetMonthlyPartitionName(parentTableName, year, month);
+      var start = new DateTimeOffset(year, month, 1, 0, 0, 0, TimeSpan.Zero);
 
       var parentQualified = PostgresIdentifierFormatter.QualifyTable(parentTableName, schema);
       var partitionQualified = PostgresIdentifierFormatter.QualifyTable(partitionName, schema);
+
+      if (year == 9999 && month == 12)
+      {
+         return string.Create(
+            CultureInfo.InvariantCulture,
+            $"CREATE TABLE IF NOT EXISTS {partitionQualified} PARTITION OF {parentQualified} FOR VALUES FROM ({start.UtcTicks}) TO (MAXVALUE);");
+      }
+
+      var end = start.AddMonths(1);
 
       return string.Create(
          CultureInfo.InvariantCulture,

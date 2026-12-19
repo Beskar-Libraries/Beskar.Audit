@@ -58,13 +58,26 @@ public sealed class MqttAuditLiveStream : IAuditLiveStream, IAsyncDisposable
       _client = client ?? throw new ArgumentNullException(nameof(client));
 
       var resolvedSinkOptions = sinkOptions ?? new MqttAuditSinkOptions { ThrowOnPublishFailure = false };
-      _sink = new MqttAuditSink(client, resolvedSinkOptions);
-      _receiverOptions = receiverOptions ?? new MqttAuditReceiverOptions
+
+      if (resolvedSinkOptions.TopicConvention is null)
+      {
+         throw new ArgumentException("Sink TopicConvention cannot be null.", nameof(sinkOptions));
+      }
+
+      var resolvedReceiverOptions = receiverOptions ?? new MqttAuditReceiverOptions
       {
          TopicConvention = resolvedSinkOptions.TopicConvention,
          HmacSecret = resolvedSinkOptions.HmacSecret,
          SignatureHeaderName = resolvedSinkOptions.SignatureHeaderName
       };
+
+      if (resolvedReceiverOptions.TopicConvention is null)
+      {
+         throw new ArgumentException("Receiver TopicConvention cannot be null.", nameof(receiverOptions));
+      }
+
+      _sink = new MqttAuditSink(client, resolvedSinkOptions);
+      _receiverOptions = resolvedReceiverOptions;
 
       var headerName = string.IsNullOrWhiteSpace(_receiverOptions.SignatureHeaderName)
          ? AuditMqttHeaderNames.DefaultSignatureHeader
@@ -323,13 +336,18 @@ public sealed class MqttAuditLiveStream : IAuditLiveStream, IAsyncDisposable
    {
       if (_verifyHmacKey is not null)
       {
-         if (!AuditMqttSignature.TryGetUserPropertyValue(userProperties, _verifySignatureHeaderUtf8, out var sig))
+         if (!AuditMqttSignature.TryGetUserPropertyValue(
+            userProperties,
+            _verifySignatureHeaderUtf8,
+            out var sig,
+            out var isDuplicateSignature))
          {
-            _receiverOptions.OnRejectedMessage?.Invoke(new MqttAuditMessageRejectedEvent(
+            NotifyRejected(
                topic,
-               null,
-               MqttAuditRejectReason.MissingSignature,
-               "Incoming MQTT audit stream message is missing the required HMAC signature header."));
+               isDuplicateSignature ? MqttAuditRejectReason.InvalidSignature : MqttAuditRejectReason.MissingSignature,
+               isDuplicateSignature
+                  ? "Incoming MQTT audit stream message contained duplicate HMAC signature headers."
+                  : "Incoming MQTT audit stream message is missing the required HMAC signature header.");
             return false;
          }
 
@@ -351,11 +369,10 @@ public sealed class MqttAuditLiveStream : IAuditLiveStream, IAsyncDisposable
 
          if (!signatureValid)
          {
-            _receiverOptions.OnRejectedMessage?.Invoke(new MqttAuditMessageRejectedEvent(
+            NotifyRejected(
                topic,
-               null,
                MqttAuditRejectReason.InvalidSignature,
-               "Incoming MQTT audit stream message failed HMAC-SHA256 signature verification."));
+               "Incoming MQTT audit stream message failed HMAC-SHA256 signature verification.");
             return false;
          }
       }
@@ -365,15 +382,43 @@ public sealed class MqttAuditLiveStream : IAuditLiveStream, IAsyncDisposable
 
       if (!allValid || decoded.Count == 0 || failedLines > 0)
       {
-         _receiverOptions.OnRejectedMessage?.Invoke(new MqttAuditMessageRejectedEvent(
+         NotifyRejected(
             topic,
-            null,
             MqttAuditRejectReason.MalformedPayload,
-            "Incoming MQTT audit stream message contained malformed JSON/NDJSON."));
+            "Incoming MQTT audit stream message contained malformed JSON/NDJSON.");
          return false;
       }
 
       return true;
+   }
+
+   private void NotifyRejected(string topic, MqttAuditRejectReason reason, string detail)
+   {
+      var callback = _receiverOptions.OnRejectedMessage;
+
+      if (callback is null)
+      {
+         return;
+      }
+
+      InvokeCallbackSafely(callback, new MqttAuditMessageRejectedEvent(topic, null, reason, detail));
+   }
+
+   private static void InvokeCallbackSafely<T>(Action<T>? callback, T argument)
+   {
+      if (callback is null)
+      {
+         return;
+      }
+
+      try
+      {
+         callback(argument);
+      }
+      catch
+      {
+         // User callback exceptions must not interrupt live stream processing.
+      }
    }
 
    private bool MatchesFilters(AuditRecord record, AuditScopeKey? scopeFilter, AuditSeverity? minSeverity)

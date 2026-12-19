@@ -111,12 +111,19 @@ internal static class AuditCodeFormattingHelper
             return $"({expression}.HasValue ? {expression}.Value.ToString(\"c\", global::System.Globalization.CultureInfo.InvariantCulture) : null)";
          }
 
+         if (kind.IsFormattable)
+         {
+            return $"({expression}.HasValue ? __FormatInvariant({expression}.Value) : null)";
+         }
+
          return $"({expression}.HasValue ? {expression}.Value.ToString() : null)";
       }
 
       if (kind.IsReferenceType)
       {
-         return $"{expression}?.ToString()";
+         return kind.IsFormattable
+            ? $"__FormatInvariant({expression})"
+            : $"{expression}?.ToString()";
       }
 
       if (supportsCultureProvider)
@@ -127,6 +134,11 @@ internal static class AuditCodeFormattingHelper
       if (kind.Kind == AuditPropertyTypeKind.TimeSpan)
       {
          return $"{expression}.ToString(\"c\", global::System.Globalization.CultureInfo.InvariantCulture)";
+      }
+
+      if (kind.IsFormattable)
+      {
+         return $"__FormatInvariant({expression})";
       }
 
       return $"{expression}.ToString()";
@@ -333,6 +345,28 @@ internal static class AuditCodeFormattingHelper
       return false;
    }
 
+   public static bool HasFormattableRecursive(SequenceArray<AuditPropertySpec> properties)
+   {
+      var items = properties.Array;
+
+      for (var i = 0; i < items.Length; i++)
+      {
+         var property = items[i];
+
+         if (property.IsIgnored)
+         {
+            continue;
+         }
+
+         if (HasFormattableInType(property.TypeKind))
+         {
+            return true;
+         }
+      }
+
+      return false;
+   }
+
    public static string ToCamelCase(string name)
    {
       if (string.IsNullOrEmpty(name) || char.IsLower(name[0]))
@@ -527,5 +561,20 @@ internal static class AuditCodeFormattingHelper
       }
 
       return kind.ElementKind is not null && HasParsableStringInType(kind.ElementKind);
+   }
+
+   private static bool HasFormattableInType(AuditTypeKindSpec kind)
+   {
+      if (kind.IsFormattable)
+      {
+         return true;
+      }
+
+      if (kind.NestedProperties.Length > 0 && HasFormattableRecursive(kind.NestedProperties))
+      {
+         return true;
+      }
+
+      return kind.ElementKind is not null && HasFormattableInType(kind.ElementKind);
    }
 }

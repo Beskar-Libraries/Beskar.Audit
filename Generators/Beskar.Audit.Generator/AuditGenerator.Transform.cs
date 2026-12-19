@@ -164,7 +164,7 @@ public sealed partial class AuditGenerator
       ValidateRoleUniqueness(builder, typeSymbol, AuditActorAttributeName, "AuditActor");
       ValidateRoleUniqueness(builder, typeSymbol, AuditTargetAttributeName, "AuditTarget");
       ValidateRoleUniqueness(builder, typeSymbol, AuditSubjectAttributeName, "AuditSubject");
-      ValidateConflictingProtections(builder, typeSymbol);
+      ValidateConflictingProtections(builder, typeSymbol, depth: 0, new HashSet<ISymbol?>(SymbolEqualityComparer.Default));
       ValidateSensitiveProperties(builder, typeSymbol, depth: 0);
 
       if (hasBlockingError)
@@ -222,6 +222,7 @@ public sealed partial class AuditGenerator
 
       var typeTemplates = ExtractTypeTemplates(typeSymbol, ct);
       var properties = ExtractProperties(typeSymbol, depth: 0, out var hasPositionalCtor, out var ctorParamNames);
+      var hasUnsatisfiedRequiredMembers = hasPositionalCtor && HasUnsatisfiedRequiredMembers(typeSymbol);
       var ctorParams = ExtractConstructorParameters(typeSymbol, properties);
       var isPublic = IsTypeEffectivelyPublic(typeSymbol) && AllParameterTypesPublic(ctorParams);
 
@@ -236,6 +237,7 @@ public sealed partial class AuditGenerator
          defaultLanguage,
          defaultScopeType,
          hasPositionalCtor,
+         hasUnsatisfiedRequiredMembers,
          ctorParamNames,
          ctorParams,
          isPublic,
@@ -291,7 +293,7 @@ public sealed partial class AuditGenerator
          hasBlockingError = true;
       }
 
-      ValidateConflictingProtections(builder, typeSymbol);
+      ValidateConflictingProtections(builder, typeSymbol, depth: 0, new HashSet<ISymbol?>(SymbolEqualityComparer.Default));
       ValidateSensitiveProperties(builder, typeSymbol, depth: 0);
 
       if (hasBlockingError)
@@ -618,6 +620,7 @@ public sealed partial class AuditGenerator
             isNullableValue,
             isReferenceType,
             underlyingFqn,
+            IsFormattable: false,
             elementKind,
             arraySymbol.ElementType.ToDisplayString(NullableFullyQualifiedFormat),
             NestedProperties: [],
@@ -648,6 +651,7 @@ public sealed partial class AuditGenerator
                isNullableValue,
                isReferenceType,
                underlyingFqn,
+               IsFormattable: false,
                elementKind,
                elementType.ToDisplayString(NullableFullyQualifiedFormat),
                NestedProperties: [],
@@ -668,6 +672,7 @@ public sealed partial class AuditGenerator
                isNullableValue,
                isReferenceType,
                underlyingFqn,
+               IsFormattable: false,
                valueKind,
                valueType.ToDisplayString(NullableFullyQualifiedFormat),
                NestedProperties: [],
@@ -676,19 +681,16 @@ public sealed partial class AuditGenerator
          }
       }
 
-      var interfaces = underlying.AllInterfaces;
+      var isFormattable = ImplementsFormattable(underlying);
 
-      for (var i = 0; i < interfaces.Length; i++)
+      if (ImplementsSelfParsable(underlying))
       {
-         var iface = interfaces[i];
-
-         if (iface.Name == "IParsable"
-            && iface.ContainingNamespace?.ToDisplayString() == "System"
-            && iface.TypeArguments.Length == 1
-            && SymbolEqualityComparer.Default.Equals(iface.TypeArguments[0], underlying))
-         {
-            return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.ParsableString, isNullableValue, isReferenceType, underlyingFqn);
-         }
+         return AuditTypeKindSpec.Simple(
+            AuditPropertyTypeKind.ParsableString,
+            isNullableValue,
+            isReferenceType,
+            underlyingFqn,
+            isFormattable);
       }
 
       if (underlying is INamedTypeSymbol nestedSymbol
@@ -705,6 +707,7 @@ public sealed partial class AuditGenerator
                isNullableValue,
                isReferenceType,
                underlyingFqn,
+               isFormattable,
                ElementKind: null,
                ElementTypeFqn: null,
                nestedProps,
@@ -713,7 +716,12 @@ public sealed partial class AuditGenerator
          }
       }
 
-      return AuditTypeKindSpec.Simple(AuditPropertyTypeKind.OtherToString, isNullableValue, isReferenceType, underlyingFqn);
+      return AuditTypeKindSpec.Simple(
+         AuditPropertyTypeKind.OtherToString,
+         isNullableValue,
+         isReferenceType,
+         underlyingFqn,
+         isFormattable);
    }
 
    private static SequenceArray<AuditConstructorParameterSpec> ExtractConstructorParameters(
@@ -767,24 +775,42 @@ public sealed partial class AuditGenerator
       where TSpec : new()
    {
       var primaryCtor = FindPrimaryConstructor(typeSymbol);
-      var members = typeSymbol.GetMembers();
+      var seenNames = new HashSet<string>(StringComparer.Ordinal);
       var count = 0;
       Location? secondLocation = null;
 
-      for (var i = 0; i < members.Length; i++)
+      for (var current = typeSymbol;
+         current is not null && current.SpecialType != SpecialType.System_Object && !IsSystemNamespace(current.ContainingNamespace);
+         current = current.BaseType)
       {
-         if (members[i] is not IPropertySymbol prop || prop.IsStatic || prop.IsIndexer || prop.GetMethod is null)
-         {
-            continue;
-         }
+         var members = current.GetMembers();
+         var currentCtor = SymbolEqualityComparer.Default.Equals(current, typeSymbol) ? primaryCtor : FindPrimaryConstructor(current);
 
-         if (HasMemberAttribute(prop, primaryCtor, attributeName))
+         for (var i = 0; i < members.Length; i++)
          {
-            count++;
-
-            if (count == 2)
+            if (members[i] is not IPropertySymbol prop
+               || prop.IsStatic
+               || prop.IsIndexer
+               || prop.GetMethod is null
+               || prop.Name == "EqualityContract"
+               || prop.ExplicitInterfaceImplementations.Length > 0)
             {
-               secondLocation = prop.Locations.Length > 0 ? prop.Locations[0] : null;
+               continue;
+            }
+
+            if (!seenNames.Add(prop.Name))
+            {
+               continue;
+            }
+
+            if (HasMemberAttribute(prop, currentCtor, attributeName))
+            {
+               count++;
+
+               if (count == 2)
+               {
+                  secondLocation = prop.Locations.Length > 0 && prop.Locations[0].IsInSource ? prop.Locations[0] : null;
+               }
             }
          }
       }
@@ -798,30 +824,73 @@ public sealed partial class AuditGenerator
 
    private static void ValidateConflictingProtections<TSpec>(
       DiagnosticBuilder<TSpec> builder,
-      INamedTypeSymbol typeSymbol)
+      INamedTypeSymbol typeSymbol,
+      int depth,
+      HashSet<ISymbol?> visited)
       where TSpec : new()
    {
-      var primaryCtor = FindPrimaryConstructor(typeSymbol);
-      var members = typeSymbol.GetMembers();
-      var fallback = typeSymbol.Locations.Length > 0 ? typeSymbol.Locations[0] : Location.None;
-
-      for (var i = 0; i < members.Length; i++)
+      if (depth > 3 || !visited.Add(typeSymbol))
       {
-         if (members[i] is not IPropertySymbol prop || prop.IsStatic || prop.IsIndexer || prop.GetMethod is null)
+         return;
+      }
+
+      var primaryCtor = FindPrimaryConstructor(typeSymbol);
+      var fallback = typeSymbol.Locations.Length > 0 ? typeSymbol.Locations[0] : Location.None;
+      var seenNames = new HashSet<string>(StringComparer.Ordinal);
+
+      for (var current = typeSymbol;
+         current is not null && current.SpecialType != SpecialType.System_Object && !IsSystemNamespace(current.ContainingNamespace);
+         current = current.BaseType)
+      {
+         var members = current.GetMembers();
+         var currentCtor = SymbolEqualityComparer.Default.Equals(current, typeSymbol) ? primaryCtor : FindPrimaryConstructor(current);
+
+         for (var i = 0; i < members.Length; i++)
          {
-            continue;
-         }
+            if (members[i] is not IPropertySymbol prop
+               || prop.IsStatic
+               || prop.IsIndexer
+               || prop.GetMethod is null
+               || prop.Name == "EqualityContract"
+               || prop.ExplicitInterfaceImplementations.Length > 0)
+            {
+               continue;
+            }
 
-         var count = 0;
+            if (depth > 0
+               && prop.GetMethod.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Internal))
+            {
+               continue;
+            }
 
-         if (HasMemberAttribute(prop, primaryCtor, AuditRedactAttributeName)) count++;
-         if (HasMemberAttribute(prop, primaryCtor, AuditHashAttributeName)) count++;
-         if (HasMemberAttribute(prop, primaryCtor, AuditPersonalDataAttributeName)) count++;
+            if (!seenNames.Add(prop.Name))
+            {
+               continue;
+            }
 
-         if (count > 1)
-         {
-            var location = prop.Locations.Length > 0 ? prop.Locations[0] : fallback;
-            builder.Add(ConflictingProtectionAttributesId, location, prop.Name, typeSymbol.Name);
+            var count = 0;
+
+            if (HasMemberAttribute(prop, currentCtor, AuditRedactAttributeName)) count++;
+            if (HasMemberAttribute(prop, currentCtor, AuditHashAttributeName)) count++;
+            if (HasMemberAttribute(prop, currentCtor, AuditPersonalDataAttributeName)) count++;
+
+            if (count > 1)
+            {
+               var location = prop.Locations.Length > 0 && prop.Locations[0].IsInSource ? prop.Locations[0] : fallback;
+               builder.Add(ConflictingProtectionAttributesId, location, prop.Name, typeSymbol.Name);
+            }
+
+            if (HasMemberAttribute(prop, currentCtor, AuditIgnoreAttributeName))
+            {
+               continue;
+            }
+
+            var nested = TryGetNestedDtoType(prop.Type);
+
+            if (nested is not null)
+            {
+               ValidateConflictingProtections(builder, nested, depth + 1, visited);
+            }
          }
       }
    }
@@ -838,53 +907,234 @@ public sealed partial class AuditGenerator
       }
 
       var primaryCtor = FindPrimaryConstructor(typeSymbol);
-      var members = typeSymbol.GetMembers();
       var fallback = typeSymbol.Locations.Length > 0 ? typeSymbol.Locations[0] : Location.None;
+      var seenNames = new HashSet<string>(StringComparer.Ordinal);
 
-      for (var i = 0; i < members.Length; i++)
+      for (var current = typeSymbol;
+         current is not null && current.SpecialType != SpecialType.System_Object && !IsSystemNamespace(current.ContainingNamespace);
+         current = current.BaseType)
       {
-         if (members[i] is not IPropertySymbol prop
-            || prop.IsStatic
-            || prop.IsIndexer
-            || prop.GetMethod is null
-            || prop.Name == "EqualityContract")
+         var members = current.GetMembers();
+         var currentCtor = SymbolEqualityComparer.Default.Equals(current, typeSymbol) ? primaryCtor : FindPrimaryConstructor(current);
+
+         for (var i = 0; i < members.Length; i++)
          {
-            continue;
-         }
-
-         var isProtected =
-            HasMemberAttribute(prop, primaryCtor, AuditRedactAttributeName)
-            || HasMemberAttribute(prop, primaryCtor, AuditHashAttributeName)
-            || HasMemberAttribute(prop, primaryCtor, AuditPersonalDataAttributeName)
-            || HasMemberAttribute(prop, primaryCtor, AuditIgnoreAttributeName)
-            || HasMemberAttribute(prop, primaryCtor, AuditAllowPlaintextAttributeName);
-
-         if (isProtected)
-         {
-            continue;
-         }
-
-         var propType = prop.Type;
-         var isStringOrIp = propType.SpecialType == SpecialType.System_String
-            || propType.ToDisplayString() == "System.Net.IPAddress";
-
-         if (isStringOrIp)
-         {
-            var token = MatchSensitiveToken(prop.Name);
-
-            if (token is not null)
+            if (members[i] is not IPropertySymbol prop
+               || prop.IsStatic
+               || prop.IsIndexer
+               || prop.GetMethod is null
+               || prop.Name == "EqualityContract"
+               || prop.ExplicitInterfaceImplementations.Length > 0)
             {
-               var location = prop.Locations.Length > 0 ? prop.Locations[0] : fallback;
-               builder.Add(UnprotectedSensitivePropertyId, location, prop.Name, typeSymbol.Name, token);
+               continue;
+            }
+
+            if (depth > 0
+               && prop.GetMethod.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Internal))
+            {
+               continue;
+            }
+
+            if (!seenNames.Add(prop.Name))
+            {
+               continue;
+            }
+
+            var isProtected =
+               HasMemberAttribute(prop, currentCtor, AuditRedactAttributeName)
+               || HasMemberAttribute(prop, currentCtor, AuditHashAttributeName)
+               || HasMemberAttribute(prop, currentCtor, AuditPersonalDataAttributeName)
+               || HasMemberAttribute(prop, currentCtor, AuditIgnoreAttributeName)
+               || HasMemberAttribute(prop, currentCtor, AuditAllowPlaintextAttributeName);
+
+            if (isProtected)
+            {
+               continue;
+            }
+
+            var propType = UnwrapNullableType(prop.Type);
+            var isStringOrIp = propType.SpecialType == SpecialType.System_String
+               || propType.ToDisplayString() == "System.Net.IPAddress";
+
+            if (isStringOrIp)
+            {
+               var token = MatchSensitiveToken(prop.Name);
+
+               if (token is not null)
+               {
+                  var location = prop.Locations.Length > 0 && prop.Locations[0].IsInSource ? prop.Locations[0] : fallback;
+                  builder.Add(UnprotectedSensitivePropertyId, location, prop.Name, typeSymbol.Name, token);
+               }
+            }
+            else if (propType is INamedTypeSymbol nested
+               && nested.TypeKind is TypeKind.Class or TypeKind.Struct
+               && !IsSystemNamespace(nested.ContainingNamespace))
+            {
+               ValidateSensitiveProperties(builder, nested, depth + 1);
             }
          }
-         else if (propType is INamedTypeSymbol nested
-            && nested.TypeKind is TypeKind.Class or TypeKind.Struct
-            && !IsSystemNamespace(nested.ContainingNamespace))
+      }
+   }
+
+   private static ITypeSymbol UnwrapNullableType(ITypeSymbol type)
+      => type is INamedTypeSymbol
          {
-            ValidateSensitiveProperties(builder, nested, depth + 1);
+            OriginalDefinition.SpecialType: SpecialType.System_Nullable_T,
+            TypeArguments.Length: 1
+         } nullableType
+         ? nullableType.TypeArguments[0]
+         : type;
+
+   private static bool ImplementsFormattable(ITypeSymbol type)
+   {
+      if (type.Name == "IFormattable"
+         && type.ContainingNamespace is { Name: "System", ContainingNamespace.IsGlobalNamespace: true })
+      {
+         return true;
+      }
+
+      var interfaces = type.AllInterfaces;
+
+      for (var i = 0; i < interfaces.Length; i++)
+      {
+         var iface = interfaces[i];
+
+         if (iface.Name == "IFormattable"
+            && iface.ContainingNamespace is { Name: "System", ContainingNamespace.IsGlobalNamespace: true })
+         {
+            return true;
          }
       }
+
+      return false;
+   }
+
+   private static bool ImplementsSelfParsable(ITypeSymbol type)
+   {
+      var interfaces = type.AllInterfaces;
+
+      for (var i = 0; i < interfaces.Length; i++)
+      {
+         var iface = interfaces[i];
+
+         if (iface.Name == "IParsable"
+            && iface.ContainingNamespace is { Name: "System", ContainingNamespace.IsGlobalNamespace: true }
+            && iface.TypeArguments.Length == 1
+            && SymbolEqualityComparer.Default.Equals(iface.TypeArguments[0], type))
+         {
+            return true;
+         }
+      }
+
+      return false;
+   }
+
+   private static INamedTypeSymbol? TryGetNestedDtoType(ITypeSymbol type)
+   {
+      var unwrapped = UnwrapNullableType(type);
+
+      if (unwrapped is IArrayTypeSymbol { Rank: 1 } arraySymbol)
+      {
+         unwrapped = UnwrapNullableType(arraySymbol.ElementType);
+      }
+      else if (unwrapped is INamedTypeSymbol { IsGenericType: true } genericSymbol)
+      {
+         var originalName = genericSymbol.OriginalDefinition.ToDisplayString();
+
+         if (originalName is "System.Collections.Generic.List<T>"
+            or "System.Collections.Generic.IReadOnlyList<T>"
+            or "System.Collections.Generic.IList<T>"
+            or "System.Collections.Generic.ICollection<T>"
+            or "System.Collections.Generic.IReadOnlyCollection<T>"
+            or "System.Collections.Generic.IEnumerable<T>"
+            or "System.Collections.Generic.HashSet<T>")
+         {
+            unwrapped = UnwrapNullableType(genericSymbol.TypeArguments[0]);
+         }
+         else if ((originalName is "System.Collections.Generic.Dictionary<TKey, TValue>"
+               or "System.Collections.Generic.IDictionary<TKey, TValue>"
+               or "System.Collections.Generic.IReadOnlyDictionary<TKey, TValue>")
+            && genericSymbol.TypeArguments[0].SpecialType == SpecialType.System_String)
+         {
+            unwrapped = UnwrapNullableType(genericSymbol.TypeArguments[1]);
+         }
+      }
+
+      if (unwrapped is INamedTypeSymbol nested
+         && nested.TypeKind is TypeKind.Class or TypeKind.Struct
+         && !IsSystemNamespace(nested.ContainingNamespace)
+         && !ImplementsSelfParsable(nested))
+      {
+         return nested;
+      }
+
+      return null;
+   }
+
+   private static bool HasUnsatisfiedRequiredMembers(INamedTypeSymbol typeSymbol)
+   {
+      var primaryCtor = FindPrimaryConstructor(typeSymbol);
+
+      if (primaryCtor is null || HasSetsRequiredMembersAttribute(primaryCtor))
+      {
+         return false;
+      }
+
+      return HasRequiredMembers(typeSymbol);
+   }
+
+   private static bool HasRequiredMembers(INamedTypeSymbol typeSymbol)
+   {
+      for (var current = typeSymbol;
+         current is not null && current.SpecialType != SpecialType.System_Object;
+         current = current.BaseType)
+      {
+         var members = current.GetMembers();
+
+         for (var i = 0; i < members.Length; i++)
+         {
+            if (members[i] is IPropertySymbol { IsStatic: false, IsRequired: true }
+               || members[i] is IFieldSymbol { IsStatic: false, IsRequired: true })
+            {
+               return true;
+            }
+         }
+      }
+
+      return false;
+   }
+
+   private static bool HasSetsRequiredMembersAttribute(IMethodSymbol ctor)
+   {
+      var attributes = ctor.GetAttributes();
+
+      for (var i = 0; i < attributes.Length; i++)
+      {
+         var attrClass = attributes[i].AttributeClass;
+
+         if (attrClass is
+            {
+               Name: "SetsRequiredMembersAttribute",
+               ContainingNamespace:
+               {
+                  Name: "CodeAnalysis",
+                  ContainingNamespace:
+                  {
+                     Name: "Diagnostics",
+                     ContainingNamespace:
+                     {
+                        Name: "System",
+                        ContainingNamespace.IsGlobalNamespace: true
+                     }
+                  }
+               }
+            })
+         {
+            return true;
+         }
+      }
+
+      return false;
    }
 
    private static string? MatchSensitiveToken(string propertyName)
@@ -933,7 +1183,8 @@ public sealed partial class AuditGenerator
          var ctor = constructors[i];
 
          if (ctor.Parameters.Length == 0
-            && ctor.DeclaredAccessibility is Accessibility.Public or Accessibility.Internal)
+            && ctor.DeclaredAccessibility is Accessibility.Public or Accessibility.Internal
+            && !(typeSymbol.IsValueType && ctor.IsImplicitlyDeclared))
          {
             hasAccessibleParameterlessCtor = true;
             break;
@@ -945,6 +1196,8 @@ public sealed partial class AuditGenerator
          return null;
       }
 
+      IMethodSymbol? bestCtor = null;
+
       for (var i = 0; i < constructors.Length; i++)
       {
          var ctor = constructors[i];
@@ -952,13 +1205,14 @@ public sealed partial class AuditGenerator
          if (ctor.Parameters.Length > 0
             && !ctor.IsImplicitlyDeclared
             && ctor.DeclaredAccessibility is Accessibility.Public or Accessibility.Internal
-            && !(ctor.Parameters.Length == 1 && SymbolEqualityComparer.Default.Equals(ctor.Parameters[0].Type, typeSymbol)))
+            && !(ctor.Parameters.Length == 1 && SymbolEqualityComparer.Default.Equals(ctor.Parameters[0].Type, typeSymbol))
+            && (bestCtor is null || ctor.Parameters.Length > bestCtor.Parameters.Length))
          {
-            return ctor;
+            bestCtor = ctor;
          }
       }
 
-      return null;
+      return bestCtor;
    }
 
    private static bool ValidateSupportedTypeShape<TSpec>(

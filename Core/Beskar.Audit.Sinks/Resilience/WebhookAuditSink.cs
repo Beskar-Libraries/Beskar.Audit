@@ -83,6 +83,11 @@ public sealed class WebhookAuditSink : IAuditSink, IDisposable
          return;
       }
 
+      for (var i = 0; i < records.Count; i++)
+      {
+         ArgumentNullException.ThrowIfNull(records[i]);
+      }
+
       if (records.Count == 1)
       {
          await WriteAsync(records[0], ct).ConfigureAwait(false);
@@ -130,10 +135,16 @@ public sealed class WebhookAuditSink : IAuditSink, IDisposable
 
       if (maxAge.HasValue)
       {
-         var nowSeconds = (timeProvider ?? TimeProvider.System).GetUtcNow().ToUnixTimeSeconds();
-         var skewSeconds = Math.Abs(nowSeconds - unixSeconds);
+         if (maxAge.Value < TimeSpan.Zero)
+         {
+            return false;
+         }
 
-         if (skewSeconds > maxAge.Value.TotalSeconds)
+         var nowSeconds = (timeProvider ?? TimeProvider.System).GetUtcNow().ToUnixTimeSeconds();
+         var skewSeconds = Int128.Abs((Int128)nowSeconds - unixSeconds);
+         var maxAgeSeconds = (Int128)(maxAge.Value.Ticks / TimeSpan.TicksPerSecond);
+
+         if (skewSeconds > maxAgeSeconds)
          {
             return false;
          }

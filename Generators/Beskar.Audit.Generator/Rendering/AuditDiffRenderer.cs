@@ -187,5 +187,15 @@ internal sealed class AuditDiffRenderer(SourceProductionContext context) : CodeR
       writer.CloseBody();
 
       AuditJsonEmissionHelper.WriteDiffEqualityHelpers(ref writer, needsSeqEq, needsDictEq);
+
+      if (AuditCodeFormattingHelper.HasFormattableRecursive(Spec.Properties))
+      {
+         writer.WriteLine();
+         writer.WriteLine("private static string? __FormatInvariant<T>(T value)");
+         writer.UpIndent();
+         writer.WriteLine("where T : global::System.IFormattable?");
+         writer.WriteLine("=> value is null ? null : value.ToString(null, global::System.Globalization.CultureInfo.InvariantCulture);");
+         writer.DownIndent();
+      }
    }
 }

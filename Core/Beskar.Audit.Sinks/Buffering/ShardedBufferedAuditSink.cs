@@ -15,6 +15,7 @@ namespace Beskar.Audit.Sinks.Buffering;
 public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
 {
    private readonly AuditShardState[] _shards;
+   private readonly IAuditFlushableSink[] _uniqueFlushableSinks;
    private readonly ShardedBufferedAuditSinkOptions _options;
    private readonly IAuditHasher? _hasher;
    private readonly CancellationTokenSource _shutdownCts = new();
@@ -60,11 +61,17 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
       var fullMode = AuditOverflowPolicyMapper.ToChannelFullMode(_options.OverflowPolicy);
 
       _shards = new AuditShardState[count];
+      var uniqueFlushables = new List<IAuditFlushableSink>();
 
       for (var i = 0; i < count; i++)
       {
          var sink = shardSinkFactory(i)
             ?? throw new InvalidOperationException($"Shard sink factory returned null for shard {i}.");
+
+         if (sink is IAuditFlushableSink flushable && !ContainsReference(uniqueFlushables, flushable))
+         {
+            uniqueFlushables.Add(flushable);
+         }
 
          AuditShardState? shardRef = null;
 
@@ -93,6 +100,8 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
          _shards[i] = shard;
          shard.WorkerTask = Task.Run(() => ProcessShardLoopAsync(shard));
       }
+
+      _uniqueFlushableSinks = uniqueFlushables.Count == 0 ? [] : [.. uniqueFlushables];
    }
 
    /// <summary>Returns the deterministic shard index assigned to <paramref name="scope"/>.</summary>
@@ -124,8 +133,12 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
 
       for (var i = 0; i < records.Count; i++)
       {
-         var record = records[i] ?? throw new ArgumentNullException(nameof(records));
-         await WriteAsync(record, ct).ConfigureAwait(false);
+         ArgumentNullException.ThrowIfNull(records[i]);
+      }
+
+      for (var i = 0; i < records.Count; i++)
+      {
+         await WriteAsync(records[i], ct).ConfigureAwait(false);
       }
    }
 
@@ -171,7 +184,7 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
 
                waitTask = shard.ProgressSignal.Task;
 
-               if (!shard.WakeCts.IsCancellationRequested)
+               if (!shard.WakeCtsDisposed && !shard.WakeCts.IsCancellationRequested)
                {
                   shard.WakeCts.Cancel();
                }
@@ -179,12 +192,9 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
 
             await waitTask.WaitAsync(ct).ConfigureAwait(false);
          }
-
-         if (shard.Sink is IAuditFlushableSink flushable)
-         {
-            await flushable.FlushAsync(ct).ConfigureAwait(false);
-         }
       }
+
+      await FlushUniqueInnerSinksAsync(ct).ConfigureAwait(false);
    }
 
    /// <summary>Completes all shard channels and awaits draining every buffered batch across all workers.</summary>
@@ -201,14 +211,7 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
       }
 
       await Task.WhenAll(tasks).WaitAsync(ct).ConfigureAwait(false);
-
-      for (var i = 0; i < _shards.Length; i++)
-      {
-         if (_shards[i].Sink is IAuditFlushableSink flushable)
-         {
-            await flushable.FlushAsync(ct).ConfigureAwait(false);
-         }
-      }
+      await FlushUniqueInnerSinksAsync(ct).ConfigureAwait(false);
    }
 
    /// <inheritdoc />
@@ -232,6 +235,7 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
          {
             using (_shards[i].FlushGate.EnterScope())
             {
+               _shards[i].WakeCtsDisposed = true;
                _shards[i].WakeCts.Dispose();
             }
          }
@@ -409,30 +413,51 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
       }
    }
 
+   private async ValueTask FlushUniqueInnerSinksAsync(CancellationToken ct)
+   {
+      for (var i = 0; i < _uniqueFlushableSinks.Length; i++)
+      {
+         await _uniqueFlushableSinks[i].FlushAsync(ct).ConfigureAwait(false);
+      }
+   }
+
+   private static bool ContainsReference(List<IAuditFlushableSink> list, IAuditFlushableSink candidate)
+   {
+      for (var i = 0; i < list.Count; i++)
+      {
+         if (ReferenceEquals(list[i], candidate))
+         {
+            return true;
+         }
+      }
+
+      return false;
+   }
+
    private static CancellationToken CaptureWakeToken(AuditShardState shard)
    {
       using (shard.FlushGate.EnterScope())
       {
-         return shard.WakeCts.Token;
+         return shard.WakeCtsDisposed ? CancellationToken.None : shard.WakeCts.Token;
       }
    }
 
-   private void CancelWake(AuditShardState shard)
+   private static void CancelWake(AuditShardState shard)
    {
       using (shard.FlushGate.EnterScope())
       {
-         if (Volatile.Read(ref _disposed) == 0 && !shard.WakeCts.IsCancellationRequested)
+         if (!shard.WakeCtsDisposed && !shard.WakeCts.IsCancellationRequested)
          {
             shard.WakeCts.Cancel();
          }
       }
    }
 
-   private void ResetWakeToken(AuditShardState shard)
+   private static void ResetWakeToken(AuditShardState shard)
    {
       using (shard.FlushGate.EnterScope())
       {
-         if (Volatile.Read(ref _disposed) == 0 && shard.WakeCts.IsCancellationRequested)
+         if (!shard.WakeCtsDisposed && shard.WakeCts.IsCancellationRequested)
          {
             shard.WakeCts.Dispose();
             shard.WakeCts = new CancellationTokenSource();

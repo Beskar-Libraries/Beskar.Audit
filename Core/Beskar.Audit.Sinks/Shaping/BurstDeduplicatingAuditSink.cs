@@ -35,6 +35,7 @@ public sealed class BurstDeduplicatingAuditSink(
    public async ValueTask WriteAsync(AuditRecord record, CancellationToken ct = default)
    {
       ArgumentNullException.ThrowIfNull(record);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
       if (record.Severity >= _options.BypassMinSeverity)
       {
@@ -50,6 +51,8 @@ public sealed class BurstDeduplicatingAuditSink(
 
       using (_lock.EnterScope())
       {
+         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
          if (_buckets.TryGetValue(key, out var existing))
          {
             if ((now - existing.WindowStartUtc) < _options.Window)

@@ -144,14 +144,20 @@ public sealed class MqttServerAuditBridge : IDisposable
 
       if (_hmacKey is not null)
       {
-         if (!AuditMqttSignature.TryGetUserPropertyValue(message.UserProperties, _signatureHeaderUtf8, out var sig))
+         if (!AuditMqttSignature.TryGetUserPropertyValue(
+            message.UserProperties,
+            _signatureHeaderUtf8,
+            out var sig,
+            out var isDuplicateSignature))
          {
             Reject(
                context,
                clientId,
-               MqttAuditRejectReason.MissingSignature,
+               isDuplicateSignature ? MqttAuditRejectReason.InvalidSignature : MqttAuditRejectReason.MissingSignature,
                PubAckReasonCode.NotAuthorized,
-               "Broker intercepted audit message without required HMAC signature header.");
+               isDuplicateSignature
+                  ? "Broker intercepted audit message with duplicate HMAC signature headers."
+                  : "Broker intercepted audit message without required HMAC signature header.");
             return;
          }
 

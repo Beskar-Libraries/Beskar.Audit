@@ -246,23 +246,29 @@ public static class MqttAuditClientExtensions
    {
       if (hmacKey is not null)
       {
-         if (!AuditMqttSignature.TryGetUserPropertyValue(userProperties, signatureHeaderUtf8, out var sig))
+         if (!AuditMqttSignature.TryGetUserPropertyValue(
+            userProperties,
+            signatureHeaderUtf8,
+            out var sig,
+            out var isDuplicateSignature))
          {
-            resolved.OnRejectedMessage?.Invoke(new MqttAuditMessageRejectedEvent(
+            NotifyRejected(
+               resolved.OnRejectedMessage,
                topic,
-               null,
-               MqttAuditRejectReason.MissingSignature,
-               "Incoming MQTT audit stream message is missing the required HMAC signature header."));
+               isDuplicateSignature ? MqttAuditRejectReason.InvalidSignature : MqttAuditRejectReason.MissingSignature,
+               isDuplicateSignature
+                  ? "Incoming MQTT audit stream message contained duplicate HMAC signature headers."
+                  : "Incoming MQTT audit stream message is missing the required HMAC signature header.");
             return false;
          }
 
          if (!AuditMqttSignature.VerifySignature(topic.AsSpan(), payload, sig.Span, hmacKey))
          {
-            resolved.OnRejectedMessage?.Invoke(new MqttAuditMessageRejectedEvent(
+            NotifyRejected(
+               resolved.OnRejectedMessage,
                topic,
-               null,
                MqttAuditRejectReason.InvalidSignature,
-               "Incoming MQTT audit stream message failed HMAC-SHA256 signature verification."));
+               "Incoming MQTT audit stream message failed HMAC-SHA256 signature verification.");
             return false;
          }
       }
@@ -272,15 +278,46 @@ public static class MqttAuditClientExtensions
 
       if (!allValid || decoded.Count == 0 || failedLines > 0)
       {
-         resolved.OnRejectedMessage?.Invoke(new MqttAuditMessageRejectedEvent(
+         NotifyRejected(
+            resolved.OnRejectedMessage,
             topic,
-            null,
             MqttAuditRejectReason.MalformedPayload,
-            "Incoming MQTT audit stream message contained malformed JSON/NDJSON."));
+            "Incoming MQTT audit stream message contained malformed JSON/NDJSON.");
          return false;
       }
 
       return true;
+   }
+
+   private static void NotifyRejected(
+      Action<MqttAuditMessageRejectedEvent>? callback,
+      string topic,
+      MqttAuditRejectReason reason,
+      string detail)
+   {
+      if (callback is null)
+      {
+         return;
+      }
+
+      InvokeCallbackSafely(callback, new MqttAuditMessageRejectedEvent(topic, null, reason, detail));
+   }
+
+   private static void InvokeCallbackSafely<T>(Action<T>? callback, T argument)
+   {
+      if (callback is null)
+      {
+         return;
+      }
+
+      try
+      {
+         callback(argument);
+      }
+      catch
+      {
+         // User callback exceptions must not interrupt audit stream processing.
+      }
    }
 
    private static bool MatchesFilters(

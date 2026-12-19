@@ -151,17 +151,26 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
    /// </summary>
    public async ValueTask<int> ReplayFallbackAsync(CancellationToken ct = default)
    {
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
       if (_fallbackWal is null)
       {
          return 0;
       }
 
-      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-      await _replayGate.WaitAsync(ct).ConfigureAwait(false);
+      try
+      {
+         await _replayGate.WaitAsync(ct).ConfigureAwait(false);
+      }
+      catch (ObjectDisposedException)
+      {
+         ObjectDisposedException.ThrowIf(true, this);
+      }
 
       try
       {
+         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
          var sealedFiles = await _fallbackWal.RotateAndSnapshotClosedSegmentsAsync(ct).ConfigureAwait(false);
 
          if (sealedFiles.Count == 0)
@@ -203,7 +212,13 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
       }
       finally
       {
-         _replayGate.Release();
+         try
+         {
+            _replayGate.Release();
+         }
+         catch (ObjectDisposedException)
+         {
+         }
       }
    }
 
@@ -215,9 +230,19 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
          return;
       }
 
-      if (_fallbackWal is not null)
+      await _replayGate.WaitAsync().ConfigureAwait(false);
+
+      try
       {
-         await _fallbackWal.DisposeAsync().ConfigureAwait(false);
+         if (_fallbackWal is not null)
+         {
+            await _fallbackWal.DisposeAsync().ConfigureAwait(false);
+         }
+      }
+      finally
+      {
+         _replayGate.Release();
+         _replayGate.Dispose();
       }
    }
 
@@ -229,7 +254,17 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
          return;
       }
 
-      _fallbackWal?.Dispose();
+      _replayGate.Wait();
+
+      try
+      {
+         _fallbackWal?.Dispose();
+      }
+      finally
+      {
+         _replayGate.Release();
+         _replayGate.Dispose();
+      }
    }
 
    private void RecordSuccess()

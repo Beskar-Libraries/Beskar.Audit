@@ -206,20 +206,30 @@ internal static class PostgresChainVerificationHelper
          checkpointMatched = true;
       }
 
+      var requiredScope = expectedCheckpoint?.Scope ?? expectedScope;
       var expectedSequence = startSequence;
       var verifiedCount = 0;
 
       await foreach (var record in orderedAscendingRecords.WithCancellation(ct).ConfigureAwait(false))
       {
-         if (expectedCheckpoint is not null && !record.ScopeKey.Equals(expectedCheckpoint.Scope))
+         if (requiredScope.HasValue)
          {
-            return AuditChainVerificationResult.Failed(
-               verifiedCount,
-               lastSequence,
-               lastHash,
-               record.Id,
-               AuditChainFailureReason.CheckpointMismatch,
-               "Record scope does not match the expected checkpoint scope.");
+            if (!record.ScopeKey.Equals(requiredScope.Value))
+            {
+               return AuditChainVerificationResult.Failed(
+                  verifiedCount,
+                  lastSequence,
+                  lastHash,
+                  record.Id,
+                  AuditChainFailureReason.CheckpointMismatch,
+                  expectedCheckpoint is not null
+                     ? "Record scope does not match the expected checkpoint scope."
+                     : "Record scope does not match the expected chain scope.");
+            }
+         }
+         else
+         {
+            requiredScope = record.ScopeKey;
          }
 
          if (record.Hash.IsEmpty)

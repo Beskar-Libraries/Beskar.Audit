@@ -319,7 +319,10 @@ public sealed partial class AuditGenerator
       {
          var ev = events[i];
 
-         if (ev.HasPositionalConstructor && ev.ConstructorParameters.Length > 0 && ev.IsPubliclyAccessible)
+         if (ev.HasPositionalConstructor
+            && ev.ConstructorParameters.Length > 0
+            && ev.IsPubliclyAccessible
+            && !ev.HasUnsatisfiedRequiredMembers)
          {
             return true;
          }

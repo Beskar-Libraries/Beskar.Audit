@@ -357,8 +357,16 @@ public static class AuditMqttSignature
       UserPropertyCollection properties,
       ReadOnlySpan<byte> headerNameUtf8,
       out ReadOnlyMemory<byte> valueUtf8)
+      => TryGetUserPropertyValue(properties, headerNameUtf8, out valueUtf8, out _);
+
+   internal static bool TryGetUserPropertyValue(
+      UserPropertyCollection properties,
+      ReadOnlySpan<byte> headerNameUtf8,
+      out ReadOnlyMemory<byte> valueUtf8,
+      out bool isDuplicate)
    {
       valueUtf8 = ReadOnlyMemory<byte>.Empty;
+      isDuplicate = false;
 
       if (headerNameUtf8.IsEmpty)
       {
@@ -387,6 +395,7 @@ public static class AuditMqttSignature
          if (matched)
          {
             valueUtf8 = ReadOnlyMemory<byte>.Empty;
+            isDuplicate = true;
             return false;
          }
 

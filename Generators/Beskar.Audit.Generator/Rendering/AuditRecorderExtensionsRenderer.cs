@@ -303,7 +303,10 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
       {
          var ev = events[i];
 
-         if (ev.HasPositionalConstructor && ev.ConstructorParameters.Length > 0 && ev.IsPubliclyAccessible)
+         if (ev.HasPositionalConstructor
+            && ev.ConstructorParameters.Length > 0
+            && ev.IsPubliclyAccessible
+            && !ev.HasUnsatisfiedRequiredMembers)
          {
             list.Add(ev);
          }

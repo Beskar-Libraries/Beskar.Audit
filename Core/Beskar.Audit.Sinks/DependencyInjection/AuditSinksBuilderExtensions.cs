@@ -36,7 +36,7 @@ public static class AuditSinksBuilderExtensions
       {
          ArgumentNullException.ThrowIfNull(builder);
 
-         var hasExisting = builder.Services.Any(static d => d.ServiceType == typeof(InMemoryAuditSink));
+         var hasExisting = builder.Services.Any(static d => !d.IsKeyedService && d.ServiceType == typeof(InMemoryAuditSink));
 
          if (!hasExisting)
          {
@@ -54,8 +54,26 @@ public static class AuditSinksBuilderExtensions
          }
          else
          {
+            var key = new object();
+
+            builder.Services.AddKeyedSingleton<InMemoryAuditSink>(
+               key,
+               (provider, _) => new InMemoryAuditSink(maxRecords, provider.GetService<IAuditHasher>()));
+
             builder.Services.AddSingleton<IAuditSink>(provider =>
-               new InMemoryAuditSink(maxRecords, provider.GetService<IAuditHasher>()));
+               provider.GetRequiredKeyedService<InMemoryAuditSink>(key));
+
+            if (registerAsReader)
+            {
+               builder.Services.TryAddSingleton<IAuditReader>(provider =>
+                  provider.GetRequiredKeyedService<InMemoryAuditSink>(key));
+
+               builder.Services.TryAddSingleton<IAuditPurgeable>(provider =>
+                  provider.GetRequiredKeyedService<InMemoryAuditSink>(key));
+
+               builder.Services.TryAddSingleton<IAuditCheckpointStore>(provider =>
+                  provider.GetRequiredKeyedService<InMemoryAuditSink>(key));
+            }
          }
 
          return builder;
@@ -74,7 +92,7 @@ public static class AuditSinksBuilderExtensions
          var options = new FileAuditSinkOptions { DirectoryPath = string.Empty };
          configure(options);
 
-         var hasExisting = builder.Services.Any(static d => d.ServiceType == typeof(FileAuditSink));
+         var hasExisting = builder.Services.Any(static d => !d.IsKeyedService && d.ServiceType == typeof(FileAuditSink));
 
          if (!hasExisting)
          {
@@ -92,8 +110,26 @@ public static class AuditSinksBuilderExtensions
          }
          else
          {
+            var key = new object();
+
+            builder.Services.AddKeyedSingleton<FileAuditSink>(
+               key,
+               (provider, _) => new FileAuditSink(options, provider.GetService<IAuditHasher>()));
+
             builder.Services.AddSingleton<IAuditSink>(provider =>
-               new FileAuditSink(options, provider.GetService<IAuditHasher>()));
+               provider.GetRequiredKeyedService<FileAuditSink>(key));
+
+            builder.Services.AddSingleton<IAuditFlushableSink>(provider =>
+               provider.GetRequiredKeyedService<FileAuditSink>(key));
+
+            if (registerAsReader)
+            {
+               builder.Services.TryAddSingleton<IAuditReader>(provider =>
+                  provider.GetRequiredKeyedService<FileAuditSink>(key));
+
+               builder.Services.TryAddSingleton<IAuditPurgeable>(provider =>
+                  provider.GetRequiredKeyedService<FileAuditSink>(key));
+            }
          }
 
          return builder;

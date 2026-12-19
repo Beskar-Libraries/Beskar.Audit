@@ -124,47 +124,55 @@ public static class AuditEntityIdExtractors
          return false;
       }
 
-      var reader = new Utf8JsonReader(utf8);
-
-      if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+      try
       {
-         return false;
-      }
+         var reader = new Utf8JsonReader(utf8);
 
-      while (reader.Read())
-      {
-         if (reader.TokenType == JsonTokenType.EndObject)
+         if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
          {
-            break;
+            return false;
          }
 
-         if (reader.TokenType != JsonTokenType.PropertyName)
+         while (reader.Read())
          {
-            continue;
-         }
-
-         var isMatch = reader.ValueTextEquals(propertyName);
-
-         if (!reader.Read())
-         {
-            break;
-         }
-
-         if (isMatch)
-         {
-            value = reader.TokenType switch
+            if (reader.TokenType == JsonTokenType.EndObject)
             {
-               JsonTokenType.String => reader.GetString(),
-               JsonTokenType.Number => Encoding.UTF8.GetString(reader.ValueSpan),
-               _ => null
-            };
-            return value is not null;
-         }
+               break;
+            }
 
-         if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
-         {
-            reader.Skip();
+            if (reader.TokenType != JsonTokenType.PropertyName)
+            {
+               continue;
+            }
+
+            var isMatch = reader.ValueTextEquals(propertyName);
+
+            if (!reader.Read())
+            {
+               break;
+            }
+
+            if (isMatch)
+            {
+               value = reader.TokenType switch
+               {
+                  JsonTokenType.String => reader.GetString(),
+                  JsonTokenType.Number => Encoding.UTF8.GetString(reader.ValueSpan),
+                  _ => null
+               };
+               return value is not null;
+            }
+
+            if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+            {
+               reader.Skip();
+            }
          }
+      }
+      catch (JsonException)
+      {
+         value = null;
+         return false;
       }
 
       return false;

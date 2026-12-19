@@ -14,6 +14,7 @@ internal readonly record struct AuditEventSpec(
    string? DefaultLanguage,
    string? DefaultScopeType,
    bool HasPositionalConstructor,
+   bool HasUnsatisfiedRequiredMembers,
    SequenceArray<string> ConstructorParameterNames,
    SequenceArray<AuditConstructorParameterSpec> ConstructorParameters,
    bool IsPubliclyAccessible,

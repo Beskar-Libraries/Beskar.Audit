@@ -378,7 +378,7 @@ public static class AuditMqttWireCodec
             }
          }
 
-         if (!closed || reader.Read() || string.IsNullOrEmpty(eventCode))
+         if (!closed || reader.Read() || string.IsNullOrWhiteSpace(eventCode))
          {
             return false;
          }

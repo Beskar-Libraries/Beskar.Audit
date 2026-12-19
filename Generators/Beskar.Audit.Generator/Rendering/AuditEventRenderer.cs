@@ -212,6 +212,16 @@ internal sealed class AuditEventRenderer(SourceProductionContext context) : Code
          writer.WriteLine("=> null;");
          writer.DownIndent();
          writer.WriteLine();
+
+         writer.WriteLine("public string? FormatMessage(");
+         writer.UpIndent();
+         writer.WriteLine("global::System.Globalization.CultureInfo? culture,");
+         writer.WriteLine("global::Beskar.Audit.Contracts.Interfaces.IAuditRedactor redactor,");
+         writer.WriteLine("bool isPersistedRead = false,");
+         writer.WriteLine("bool revealPersonalData = false)");
+         writer.WriteLine("=> null;");
+         writer.DownIndent();
+         writer.WriteLine();
          return;
       }
 
@@ -346,6 +356,16 @@ internal sealed class AuditEventRenderer(SourceProductionContext context) : Code
          writer.UpIndent();
          writer.WriteLine("where T : global::System.IParsable<T>");
          writer.WriteLine("=> T.TryParse(s, global::System.Globalization.CultureInfo.InvariantCulture, out value);");
+         writer.DownIndent();
+      }
+
+      if (AuditCodeFormattingHelper.HasFormattableRecursive(Spec.Properties))
+      {
+         writer.WriteLine();
+         writer.WriteLine("private static string? __FormatInvariant<T>(T value)");
+         writer.UpIndent();
+         writer.WriteLine("where T : global::System.IFormattable?");
+         writer.WriteLine("=> value is null ? null : value.ToString(null, global::System.Globalization.CultureInfo.InvariantCulture);");
          writer.DownIndent();
       }
    }

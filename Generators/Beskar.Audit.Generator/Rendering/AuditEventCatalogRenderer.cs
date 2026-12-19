@@ -52,6 +52,7 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
       }
 
       var entityMap = CollectEntityExtractors(distinct);
+      var propertyAliases = CollectPropertyAliases(distinct);
 
       var writer = new CodeTextWriter(stackalloc char[2048], stackalloc char[128]);
 
@@ -70,8 +71,9 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
          WriteFormatRecordMethods(ref writer, distinct);
          WriteAcceptLanguageMethod(ref writer);
          WriteTranslationCoverageMethods(ref writer);
-         WriteFormatRecordLocalizedMethod(ref writer);
+         WriteFormatRecordLocalizedMethod(ref writer, propertyAliases.Count > 0);
          WriteEntityExtractorFactory(ref writer, entityMap);
+         WriteResolvePropertyAlias(ref writer, propertyAliases);
          WriteNestedAdapters(ref writer, entityMap);
 
          writer.CloseBody();
@@ -340,7 +342,7 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
       writer.WriteLine();
    }
 
-   private static void WriteFormatRecordLocalizedMethod(ref CodeTextWriter writer)
+   private static void WriteFormatRecordLocalizedMethod(ref CodeTextWriter writer, bool hasPropertyAliases)
    {
       writer.WriteLine("public static string FormatRecordLocalized(");
       writer.UpIndent();
@@ -351,12 +353,24 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
       writer.OpenBody();
 
       writer.WriteLine("var tpl = templateResolver(record.EventCode);");
+
+      if (hasPropertyAliases)
+      {
+         writer.WriteLine("var usedDescriptorFallback = false;");
+      }
+
       writer.WriteLine();
       writer.WriteLine("if (string.IsNullOrEmpty(tpl))");
       writer.OpenBody();
       writer.WriteLine("if (TryGetDescriptor(record.EventCode, out var desc) && desc is not null && !string.IsNullOrEmpty(desc.Template))");
       writer.OpenBody();
       writer.WriteLine("tpl = desc.Template;");
+
+      if (hasPropertyAliases)
+      {
+         writer.WriteLine("usedDescriptorFallback = true;");
+      }
+
       writer.CloseBody();
       writer.WriteLine("else");
       writer.OpenBody();
@@ -431,14 +445,62 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
       writer.OpenBody();
       writer.WriteLine("var placeholder = tpl.Substring(index + 1, end - index - 1);");
       writer.WriteLine();
-      writer.WriteLine("if (values.TryGetValue(placeholder, out var found))");
-      writer.OpenBody();
-      writer.WriteLine("result.Append(found);");
-      writer.CloseBody();
-      writer.WriteLine("else");
-      writer.OpenBody();
-      writer.WriteLine("result.Append(tpl, index, end - index + 1);");
-      writer.CloseBody();
+
+      if (hasPropertyAliases)
+      {
+         writer.WriteLine("string? found = null;");
+         writer.WriteLine("var resolved = false;");
+         writer.WriteLine();
+         writer.WriteLine("if (usedDescriptorFallback)");
+         writer.OpenBody();
+         writer.WriteLine("var alias = ResolvePropertyAlias(record.EventCode, placeholder);");
+         writer.WriteLine();
+         writer.WriteLine("if (alias is not null)");
+         writer.OpenBody();
+         writer.WriteLine("resolved = values.TryGetValue(alias, out found);");
+         writer.CloseBody();
+         writer.WriteLine();
+         writer.WriteLine("if (!resolved)");
+         writer.OpenBody();
+         writer.WriteLine("resolved = values.TryGetValue(placeholder, out found);");
+         writer.CloseBody();
+         writer.CloseBody();
+         writer.WriteLine("else");
+         writer.OpenBody();
+         writer.WriteLine("resolved = values.TryGetValue(placeholder, out found);");
+         writer.WriteLine();
+         writer.WriteLine("if (!resolved)");
+         writer.OpenBody();
+         writer.WriteLine("var alias = ResolvePropertyAlias(record.EventCode, placeholder);");
+         writer.WriteLine();
+         writer.WriteLine("if (alias is not null)");
+         writer.OpenBody();
+         writer.WriteLine("resolved = values.TryGetValue(alias, out found);");
+         writer.CloseBody();
+         writer.CloseBody();
+         writer.CloseBody();
+         writer.WriteLine();
+         writer.WriteLine("if (resolved)");
+         writer.OpenBody();
+         writer.WriteLine("result.Append(found);");
+         writer.CloseBody();
+         writer.WriteLine("else");
+         writer.OpenBody();
+         writer.WriteLine("result.Append(tpl, index, end - index + 1);");
+         writer.CloseBody();
+      }
+      else
+      {
+         writer.WriteLine("if (values.TryGetValue(placeholder, out var found))");
+         writer.OpenBody();
+         writer.WriteLine("result.Append(found);");
+         writer.CloseBody();
+         writer.WriteLine("else");
+         writer.OpenBody();
+         writer.WriteLine("result.Append(tpl, index, end - index + 1);");
+         writer.CloseBody();
+      }
+
       writer.WriteLine();
       writer.WriteLine("index = end + 1;");
       writer.WriteLine("continue;");
@@ -488,6 +550,45 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
 
       writer.DownIndent();
       writer.WriteLine("];");
+      writer.CloseBody();
+      writer.WriteLine();
+   }
+
+   private static void WriteResolvePropertyAlias(
+      ref CodeTextWriter writer,
+      List<(string EventCode, List<(string ClrName, string JsonName)> Aliases)> propertyAliases)
+   {
+      if (propertyAliases.Count == 0)
+      {
+         return;
+      }
+
+      writer.WriteLine("private static string? ResolvePropertyAlias(string eventCode, string placeholder)");
+      writer.OpenBody();
+      writer.WriteLine("switch (eventCode)");
+      writer.OpenBody();
+
+      for (var i = 0; i < propertyAliases.Count; i++)
+      {
+         var (eventCode, aliases) = propertyAliases[i];
+
+         writer.WriteLineInterpolated($"case {AuditCodeFormattingHelper.FormatLiteral(eventCode)}:");
+         writer.UpIndent();
+
+         for (var j = 0; j < aliases.Count; j++)
+         {
+            var (clrName, jsonName) = aliases[j];
+            writer.WriteLineInterpolated(
+               $"if (string.Equals(placeholder, {AuditCodeFormattingHelper.FormatLiteral(clrName)}, global::System.StringComparison.OrdinalIgnoreCase)) return {AuditCodeFormattingHelper.FormatLiteral(jsonName)};");
+         }
+
+         writer.WriteLine("break;");
+         writer.DownIndent();
+      }
+
+      writer.CloseBody();
+      writer.WriteLine();
+      writer.WriteLine("return null;");
       writer.CloseBody();
       writer.WriteLine();
    }
@@ -747,6 +848,45 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
       }
 
       result.Sort(static (left, right) => string.CompareOrdinal(left.EntityType, right.EntityType));
+
+      return result;
+   }
+
+   private static List<(string EventCode, List<(string ClrName, string JsonName)> Aliases)> CollectPropertyAliases(
+      List<AuditEventSpec> distinct)
+   {
+      var result = new List<(string EventCode, List<(string ClrName, string JsonName)> Aliases)>();
+
+      for (var i = 0; i < distinct.Count; i++)
+      {
+         var ev = distinct[i];
+         var props = ev.Properties.Array;
+         List<(string ClrName, string JsonName)>? aliases = null;
+         var seenClr = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+         for (var j = 0; j < props.Length; j++)
+         {
+            var p = props[j];
+
+            if (p.IsIgnored || string.Equals(p.JsonName, p.Name, StringComparison.OrdinalIgnoreCase))
+            {
+               continue;
+            }
+
+            if (!seenClr.Add(p.Name))
+            {
+               continue;
+            }
+
+            aliases ??= [];
+            aliases.Add((p.Name, p.JsonName));
+         }
+
+         if (aliases is not null)
+         {
+            result.Add((ev.Code, aliases));
+         }
+      }
 
       return result;
    }
