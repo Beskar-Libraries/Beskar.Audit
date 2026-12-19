@@ -29,7 +29,6 @@
    <Target Name="PackAnalyzer">
       <ItemGroup>
          <TfmSpecificPackageFile Include="..\..\Generators\Beskar.Audit.Generator\bin\$(Configuration)\netstandard2.0\Beskar.Audit.Generator.dll" PackagePath="analyzers/dotnet/cs" />
-         <TfmSpecificPackageFile Include="..\..\Generators\Beskar.Audit.Generator\bin\$(Configuration)\netstandard2.0\Microsoft.Bcl.HashCode.dll" PackagePath="analyzers/dotnet/cs" />
       </ItemGroup>
    </Target>
 

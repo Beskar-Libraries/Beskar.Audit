@@ -67,15 +67,21 @@ internal readonly struct SequenceArray<T>
 
    public override int GetHashCode()
    {
-      var hash = new HashCode();
       var items = Array;
+      var comparer = EqualityComparer<T>.Default;
 
-      for (var i = 0; i < items.Length; i++)
+      unchecked
       {
-         hash.Add(items[i]);
-      }
+         var hash = 17;
 
-      return hash.ToHashCode();
+         for (var i = 0; i < items.Length; i++)
+         {
+            var item = items[i];
+            hash = (hash * 31) + (item is null ? 0 : comparer.GetHashCode(item));
+         }
+
+         return hash;
+      }
    }
 
    T IReadOnlyList<T>.this[int index] => Array[index];

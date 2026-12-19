@@ -15,7 +15,6 @@
       <NoWarn>$(NoWarn);RS2008;NU5128</NoWarn>
       <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
       <PolySharpUsePublicAccessibilityForGeneratedTypes>true</PolySharpUsePublicAccessibilityForGeneratedTypes>
-      <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
       <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
    </PropertyGroup>
 
@@ -23,22 +22,15 @@
       <PackageReference Include="Microsoft.CodeAnalysis.CSharp" PrivateAssets="all" />
       <PackageReference Include="Microsoft.CodeAnalysis.Analyzers" PrivateAssets="all" />
       <PackageReference Include="PolySharp" PrivateAssets="all" />
-      <PackageReference Include="System.Memory" />
-      <PackageReference Include="Microsoft.Bcl.HashCode" />
+      <PackageReference Include="System.Memory" PrivateAssets="all" />
    </ItemGroup>
 
    <ItemGroup>
       <None Include="$(OutputPath)\$(AssemblyName).dll" Pack="true" PackagePath="analyzers/dotnet/cs" Visible="false" />
    </ItemGroup>
 
-   <PropertyGroup>
-      <GetTargetPathDependsOn>$(GetTargetPathDependsOn);GetDependencyTargetPaths</GetTargetPathDependsOn>
-   </PropertyGroup>
-
-   <Target Name="GetDependencyTargetPaths">
-      <ItemGroup>
-         <TargetPathWithTargetPlatformMoniker Include="$(TargetDir)*.dll" Exclude="$(TargetPath)" IncludeRuntimeDependency="false" />
-      </ItemGroup>
-   </Target>
+   <ItemGroup>
+      <InternalsVisibleTo Include="Beskar.Audit.Generator.Tests" />
+   </ItemGroup>
 
 </Project>
