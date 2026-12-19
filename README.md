@@ -1,10 +1,6 @@
-<h1>
 <p align="center">
-   <img src="https://raw.githubusercontent.com/Beskar-Libraries/Beskar.Audit/master/Resources/banner.png" alt="Logo" width="256" />
-   <br />
-   Beskar.Audit
+   <img src="https://raw.githubusercontent.com/Beskar-Libraries/Beskar.Audit/master/Resources/banner.png" alt="Beskar.Audit" width="100%" />
 </p>
-</h1>
 <p align="center">
    Fast, <code>.NET 11</code> native, high-performance, low-allocation auditing framework.<br/>
    Built for modern <code>C#</code> with compile-time source generation, cryptographic hash chains, GDPR crypto-shredding, localization, and pluggable storage/transport adapters.<br/>
