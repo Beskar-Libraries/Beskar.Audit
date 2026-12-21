@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Interfaces;
@@ -102,9 +103,32 @@ internal static class EfCoreChainVerificationHelper
       return verifier.Verify(payloadBuffer.WrittenSpan, signatureOwner.Span[..signatureLength]);
    }
 
-   public static async ValueTask<AuditChainVerificationResult> VerifyRangeAsync(
+   public static ValueTask<AuditChainVerificationResult> VerifyRangeAsync(
       AuditScopeKey expectedScope,
       IAsyncEnumerable<AuditRecord> orderedAscendingRecords,
+      AuditSequenceNumber startSequence,
+      AuditHash startPreviousHash,
+      AuditCheckpoint? expectedCheckpoint,
+      IAuditCheckpointSigner? checkpointVerifier,
+      IAuditHasher? hasher,
+      CancellationToken ct = default)
+   {
+      ArgumentNullException.ThrowIfNull(orderedAscendingRecords);
+
+      return VerifyRangeAsync(
+         expectedScope,
+         WrapRecordsAsync(orderedAscendingRecords, ct),
+         startSequence,
+         startPreviousHash,
+         expectedCheckpoint,
+         checkpointVerifier,
+         hasher,
+         ct);
+   }
+
+   public static async ValueTask<AuditChainVerificationResult> VerifyRangeAsync(
+      AuditScopeKey expectedScope,
+      IAsyncEnumerable<EfCoreVerifiedRecord> orderedAscendingRecords,
       AuditSequenceNumber startSequence,
       AuditHash startPreviousHash,
       AuditCheckpoint? expectedCheckpoint,
@@ -172,8 +196,21 @@ internal static class EfCoreChainVerificationHelper
       var expectedSequence = startSequence;
       var verifiedCount = 0;
 
-      await foreach (var record in orderedAscendingRecords.WithCancellation(ct).ConfigureAwait(false))
+      await foreach (var item in orderedAscendingRecords.WithCancellation(ct).ConfigureAwait(false))
       {
+         var record = item.Record;
+
+         if (item.HasInvalidSeverity)
+         {
+            return AuditChainVerificationResult.Failed(
+               verifiedCount,
+               lastSequence,
+               lastHash,
+               record.Id,
+               AuditChainFailureReason.HashMismatch,
+               string.Create(CultureInfo.InvariantCulture, $"Tampering detected at sequence {record.ScopeSequence.Value}: undefined severity value."));
+         }
+
          if (record.Hash.IsEmpty)
          {
             return AuditChainVerificationResult.Failed(
@@ -255,6 +292,16 @@ internal static class EfCoreChainVerificationHelper
       }
 
       return AuditChainVerificationResult.Valid(verifiedCount, lastSequence, lastHash);
+   }
+
+   private static async IAsyncEnumerable<EfCoreVerifiedRecord> WrapRecordsAsync(
+      IAsyncEnumerable<AuditRecord> records,
+      [EnumeratorCancellation] CancellationToken ct = default)
+   {
+      await foreach (var record in records.WithCancellation(ct).ConfigureAwait(false))
+      {
+         yield return new EfCoreVerifiedRecord(record, !record.Severity.IsFastDefined());
+      }
    }
 
    private static void WriteSignedCheckpointPayload(

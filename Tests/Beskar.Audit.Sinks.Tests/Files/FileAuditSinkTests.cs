@@ -54,6 +54,10 @@ public sealed class FileAuditSinkTests
          var files = sink.GetLogFiles();
          await Assert.That(files.Count).IsGreaterThanOrEqualTo(2);
 
+         var cleanVerification = await sink.VerifyChainAsync(new AuditScopeKey("guild", "g-1"));
+         await Assert.That(cleanVerification.IsValid).IsTrue();
+         await Assert.That(cleanVerification.VerifiedCount).IsEqualTo(3);
+
          await File.AppendAllTextAsync(files[0], "\nnot-valid-json\n{}\n");
 
          await Assert.That(await sink.CountAsync(new AuditQuery())).IsEqualTo(3);
@@ -67,9 +71,9 @@ public sealed class FileAuditSinkTests
          await Assert.That(page.Items.Count).IsEqualTo(2);
          await Assert.That(page.HasMore).IsTrue();
 
-         var verification = await sink.VerifyChainAsync(new AuditScopeKey("guild", "g-1"));
-         await Assert.That(verification.IsValid).IsTrue();
-         await Assert.That(verification.VerifiedCount).IsEqualTo(3);
+         var corruptVerification = await sink.VerifyChainAsync(new AuditScopeKey("guild", "g-1"));
+         await Assert.That(corruptVerification.IsValid).IsFalse();
+         await Assert.That(corruptVerification.FailureReason).IsEqualTo(AuditChainFailureReason.HashMismatch);
 
          var retention = new AuditRetentionPolicy
          {

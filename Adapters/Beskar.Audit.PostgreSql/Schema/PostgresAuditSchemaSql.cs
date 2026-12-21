@@ -170,7 +170,7 @@ public static class PostgresAuditSchemaSql
       await using var connection = await dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
 
       if (!string.IsNullOrWhiteSpace(resolved.Schema)
-         && !string.Equals(resolved.Schema, "public", StringComparison.OrdinalIgnoreCase))
+         && !string.Equals(resolved.Schema, "public", StringComparison.Ordinal))
       {
          var quotedSchema = PostgresIdentifierFormatter.QuoteIdentifier(resolved.Schema.AsSpan());
          await using var schemaCommand = new NpgsqlCommand($"CREATE SCHEMA IF NOT EXISTS {quotedSchema};", connection);

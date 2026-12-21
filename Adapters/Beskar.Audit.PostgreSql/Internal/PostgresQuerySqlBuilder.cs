@@ -285,6 +285,65 @@ internal static class PostgresQuerySqlBuilder
       }
    }
 
+   public static void PopulateUndefinedSeverityPurgeCommand(
+      NpgsqlCommand command,
+      PostgresAuditTableLayout layout,
+      short[] definedSeverities,
+      long cutoffTicks,
+      string[] overriddenCategories,
+      AuditScopeKey[] legalHolds)
+   {
+      var writer = new BufferWriter<char>(stackalloc char[StackCharThreshold]);
+
+      try
+      {
+         writer.Write("DELETE FROM ");
+         writer.Write(layout.QualifiedEntriesTable);
+         writer.Write(" WHERE NOT (");
+         writer.Write(layout.Severity);
+         writer.Write(" = ANY(@p_defined_sevs)) AND ");
+         writer.Write(layout.OccurredAtUtcTicks);
+         writer.Write(" < @p_cutoff");
+
+         var definedParam = new NpgsqlParameter<short[]>("p_defined_sevs", definedSeverities)
+         {
+            NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Smallint
+         };
+
+         command.Parameters.Add(definedParam);
+         command.Parameters.Add(new NpgsqlParameter<long>("p_cutoff", cutoffTicks));
+
+         if (overriddenCategories.Length > 0)
+         {
+            var normalizedCategories = new string[overriddenCategories.Length];
+
+            for (var i = 0; i < overriddenCategories.Length; i++)
+            {
+               normalizedCategories[i] = overriddenCategories[i].ToLowerInvariant();
+            }
+
+            writer.Write(" AND NOT (LOWER(");
+            writer.Write(layout.Category);
+            writer.Write(") = ANY(@p_excluded_cats))");
+
+            var param = new NpgsqlParameter<string[]>("p_excluded_cats", normalizedCategories)
+            {
+               NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text
+            };
+
+            command.Parameters.Add(param);
+         }
+
+         AppendLegalHoldExclusions(ref writer, command, layout, legalHolds);
+
+         command.CommandText = writer.WrittenSpan.ToString();
+      }
+      finally
+      {
+         writer.Dispose();
+      }
+   }
+
    private static bool WriteQueryFilters(
       ref BufferWriter<char> writer,
       NpgsqlCommand command,

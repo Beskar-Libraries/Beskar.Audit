@@ -14,8 +14,8 @@ namespace Beskar.Audit.Mqtt.Serialization;
 /// </summary>
 public static class AuditMqttWireCodec
 {
-   private const int MaxPayloadBytes = 4 * 1024 * 1024;
-   private const int MaxBatchRecords = 10_000;
+   internal const int MaxPayloadBytes = 4 * 1024 * 1024;
+   internal const int MaxBatchRecords = 10_000;
 
    private static readonly DisposableObjectPool<AuditMqttJsonBufferState> WriterPool = new(
       new ObjectPoolOptions<AuditMqttJsonBufferState>
@@ -455,6 +455,7 @@ public static class AuditMqttWireCodec
          return false;
       }
 
+      var initialCount = destination.Count;
       var decodedCount = 0;
 
       while (!remaining.IsEmpty)
@@ -495,6 +496,18 @@ public static class AuditMqttWireCodec
          {
             failedLines++;
          }
+      }
+
+      if (decodedCount == 0 && failedLines > 0 && TryDeserializeRecord(payloadUtf8, out var prettyRecord) && prettyRecord is not null)
+      {
+         if (destination.Count > initialCount)
+         {
+            destination.RemoveRange(initialCount, destination.Count - initialCount);
+         }
+
+         destination.Add(prettyRecord);
+         failedLines = 0;
+         return true;
       }
 
       return decodedCount > 0 && failedLines == 0;

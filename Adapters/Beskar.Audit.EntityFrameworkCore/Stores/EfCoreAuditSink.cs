@@ -50,17 +50,29 @@ public sealed class EfCoreAuditSink<TContext> : IAuditSink
    {
       ArgumentNullException.ThrowIfNull(record);
 
-      await EfCoreAuditWriteHelper.StageRecordAsync(
-         _db,
-         record,
-         _options.EnableTransactionalHashChain,
-         _options.EnableOutbox,
-         _hasher,
-         ct).ConfigureAwait(false);
+      var batch = new EfCorePendingAuditBatch();
 
-      if (_options.AutoSaveChanges)
+      try
       {
-         await _db.SaveChangesAsync(ct).ConfigureAwait(false);
+         var staged = await EfCoreAuditWriteHelper.StageRecordWithTrackingAsync(
+            _db,
+            record,
+            _options.EnableTransactionalHashChain,
+            _options.EnableOutbox,
+            _hasher,
+            ct).ConfigureAwait(false);
+
+         EfCoreAuditWriteHelper.TrackStagedItem(batch, staged);
+
+         if (_options.AutoSaveChanges)
+         {
+            await _db.SaveChangesAsync(ct).ConfigureAwait(false);
+         }
+      }
+      catch
+      {
+         EfCoreAuditWriteHelper.RollbackBatch(_db, batch);
+         throw;
       }
    }
 
@@ -76,21 +88,35 @@ public sealed class EfCoreAuditSink<TContext> : IAuditSink
 
       for (var i = 0; i < records.Count; i++)
       {
-         var record = records[i];
-         ArgumentNullException.ThrowIfNull(record);
-
-         await EfCoreAuditWriteHelper.StageRecordAsync(
-            _db,
-            record,
-            _options.EnableTransactionalHashChain,
-            _options.EnableOutbox,
-            _hasher,
-            ct).ConfigureAwait(false);
+         ArgumentNullException.ThrowIfNull(records[i]);
       }
 
-      if (_options.AutoSaveChanges)
+      var batch = new EfCorePendingAuditBatch();
+
+      try
       {
-         await _db.SaveChangesAsync(ct).ConfigureAwait(false);
+         for (var i = 0; i < records.Count; i++)
+         {
+            var staged = await EfCoreAuditWriteHelper.StageRecordWithTrackingAsync(
+               _db,
+               records[i],
+               _options.EnableTransactionalHashChain,
+               _options.EnableOutbox,
+               _hasher,
+               ct).ConfigureAwait(false);
+
+            EfCoreAuditWriteHelper.TrackStagedItem(batch, staged);
+         }
+
+         if (_options.AutoSaveChanges)
+         {
+            await _db.SaveChangesAsync(ct).ConfigureAwait(false);
+         }
+      }
+      catch
+      {
+         EfCoreAuditWriteHelper.RollbackBatch(_db, batch);
+         throw;
       }
    }
 }

@@ -27,6 +27,7 @@ public sealed partial class BeskarAuditSaveChangesInterceptor : SaveChangesInter
    private readonly AsyncLocal<bool> _inHook = new();
 
    private readonly ConditionalWeakTable<DbContext, EfCorePendingAuditBatch> _pendingBatches = new();
+   private readonly ConditionalWeakTable<DbContext, HashSet<string>> _staleHeadScopes = new();
 
    /// <summary>Creates a save-changes interceptor with optional redaction, crypto-shredding, hashing, and enrichment services.</summary>
    public BeskarAuditSaveChangesInterceptor(
@@ -205,7 +206,7 @@ public sealed partial class BeskarAuditSaveChangesInterceptor : SaveChangesInter
    {
       if (eventData.Context is not null && !_inHook.Value && !result.IsSuppressed)
       {
-         RollbackPendingBatch(eventData.Context);
+         RollbackPendingBatch(eventData.Context, markHeadsStale: true);
       }
 
       return base.ThrowingConcurrencyException(eventData, result);
@@ -219,7 +220,7 @@ public sealed partial class BeskarAuditSaveChangesInterceptor : SaveChangesInter
    {
       if (eventData.Context is not null && !_inHook.Value && !result.IsSuppressed)
       {
-         RollbackPendingBatch(eventData.Context);
+         RollbackPendingBatch(eventData.Context, markHeadsStale: true);
       }
 
       return base.ThrowingConcurrencyExceptionAsync(eventData, result, cancellationToken);
@@ -239,6 +240,7 @@ public sealed partial class BeskarAuditSaveChangesInterceptor : SaveChangesInter
       var context = BuildEnrichedContext();
       var timeProvider = _options.TimeProvider ?? TimeProvider.System;
       var batch = new EfCorePendingAuditBatch();
+      var staleHeadScopes = TryGetStaleHeadScopes(db);
 
       try
       {
@@ -278,14 +280,15 @@ public sealed partial class BeskarAuditSaveChangesInterceptor : SaveChangesInter
                record,
                _options.EnableTransactionalHashChain,
                _options.EnableOutbox,
-               _hasher);
+               _hasher,
+               staleHeadScopes);
 
-            TrackStagedItem(batch, staged);
+            EfCoreAuditWriteHelper.TrackStagedItem(batch, staged);
          }
       }
       catch
       {
-         RollbackBatch(db, batch);
+         EfCoreAuditWriteHelper.RollbackBatch(db, batch);
          throw;
       }
 
@@ -309,6 +312,7 @@ public sealed partial class BeskarAuditSaveChangesInterceptor : SaveChangesInter
       var context = BuildEnrichedContext();
       var timeProvider = _options.TimeProvider ?? TimeProvider.System;
       var batch = new EfCorePendingAuditBatch();
+      var staleHeadScopes = TryGetStaleHeadScopes(db);
 
       try
       {
@@ -349,14 +353,15 @@ public sealed partial class BeskarAuditSaveChangesInterceptor : SaveChangesInter
                _options.EnableTransactionalHashChain,
                _options.EnableOutbox,
                _hasher,
-               ct).ConfigureAwait(false);
+               ct,
+               staleHeadScopes).ConfigureAwait(false);
 
-            TrackStagedItem(batch, staged);
+            EfCoreAuditWriteHelper.TrackStagedItem(batch, staged);
          }
       }
       catch
       {
-         RollbackBatch(db, batch);
+         EfCoreAuditWriteHelper.RollbackBatch(db, batch);
          throw;
       }
 
@@ -369,6 +374,8 @@ public sealed partial class BeskarAuditSaveChangesInterceptor : SaveChangesInter
    private void FlushDeferredEntries(DbContext db, List<EfCoreDeferredTrackedEntity> deferredEntries)
    {
       var deferredBatch = new EfCorePendingAuditBatch();
+      var staleHeadScopes = TryGetStaleHeadScopes(db);
+      var preservedDirty = CaptureAndSuspendPreExistingDirtyEntries(db, out var previousAutoDetect);
 
       try
       {
@@ -395,20 +402,33 @@ public sealed partial class BeskarAuditSaveChangesInterceptor : SaveChangesInter
                record,
                _options.EnableTransactionalHashChain,
                _options.EnableOutbox,
-               _hasher);
+               _hasher,
+               staleHeadScopes);
 
-            TrackStagedItem(deferredBatch, staged);
+            EfCoreAuditWriteHelper.TrackStagedItem(deferredBatch, staged);
          }
 
          if (deferredBatch.StagedEntries.Count > 0)
          {
-            db.SaveChanges();
+            if (preservedDirty is not null)
+            {
+               db.SaveChanges(acceptAllChangesOnSuccess: false);
+               AcceptStagedAuditBatch(db, deferredBatch);
+            }
+            else
+            {
+               db.SaveChanges();
+            }
          }
       }
       catch
       {
-         RollbackBatch(db, deferredBatch);
+         EfCoreAuditWriteHelper.RollbackBatch(db, deferredBatch);
          throw;
+      }
+      finally
+      {
+         RestorePreExistingDirtyEntries(db, preservedDirty, previousAutoDetect);
       }
    }
 
@@ -418,6 +438,8 @@ public sealed partial class BeskarAuditSaveChangesInterceptor : SaveChangesInter
       CancellationToken ct)
    {
       var deferredBatch = new EfCorePendingAuditBatch();
+      var staleHeadScopes = TryGetStaleHeadScopes(db);
+      var preservedDirty = CaptureAndSuspendPreExistingDirtyEntries(db, out var previousAutoDetect);
 
       try
       {
@@ -445,22 +467,142 @@ public sealed partial class BeskarAuditSaveChangesInterceptor : SaveChangesInter
                _options.EnableTransactionalHashChain,
                _options.EnableOutbox,
                _hasher,
-               ct).ConfigureAwait(false);
+               ct,
+               staleHeadScopes).ConfigureAwait(false);
 
-            TrackStagedItem(deferredBatch, staged);
+            EfCoreAuditWriteHelper.TrackStagedItem(deferredBatch, staged);
          }
 
          if (deferredBatch.StagedEntries.Count > 0)
          {
-            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            if (preservedDirty is not null)
+            {
+               await db.SaveChangesAsync(acceptAllChangesOnSuccess: false, ct).ConfigureAwait(false);
+               AcceptStagedAuditBatch(db, deferredBatch);
+            }
+            else
+            {
+               await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            }
          }
       }
       catch
       {
-         RollbackBatch(db, deferredBatch);
+         EfCoreAuditWriteHelper.RollbackBatch(db, deferredBatch);
          throw;
       }
+      finally
+      {
+         RestorePreExistingDirtyEntries(db, preservedDirty, previousAutoDetect);
+      }
    }
+
+   private static List<EfCoreDirtyEntrySnapshot>? CaptureAndSuspendPreExistingDirtyEntries(
+      DbContext db,
+      out bool previousAutoDetect)
+   {
+      previousAutoDetect = db.ChangeTracker.AutoDetectChangesEnabled;
+      List<EfCoreDirtyEntrySnapshot>? snapshots = null;
+
+      foreach (var entry in db.ChangeTracker.Entries())
+      {
+         if (entry.State is not (EntityState.Added or EntityState.Modified or EntityState.Deleted))
+         {
+            continue;
+         }
+
+         List<(PropertyEntry Property, object? OriginalValue)>? modifiedProps = null;
+
+         if (entry.State == EntityState.Modified)
+         {
+            foreach (var prop in entry.Properties)
+            {
+               if (prop.IsModified)
+               {
+                  modifiedProps ??= [];
+                  modifiedProps.Add((prop, prop.OriginalValue));
+               }
+            }
+         }
+
+         snapshots ??= [];
+         snapshots.Add(new EfCoreDirtyEntrySnapshot(entry, entry.State, modifiedProps));
+      }
+
+      if (snapshots is null)
+      {
+         return null;
+      }
+
+      db.ChangeTracker.AutoDetectChangesEnabled = false;
+
+      for (var i = 0; i < snapshots.Count; i++)
+      {
+         snapshots[i].Entry.State = EntityState.Unchanged;
+      }
+
+      return snapshots;
+   }
+
+   private static void AcceptStagedAuditBatch(DbContext db, EfCorePendingAuditBatch batch)
+   {
+      for (var i = 0; i < batch.StagedEntries.Count; i++)
+      {
+         db.Entry(batch.StagedEntries[i]).State = EntityState.Unchanged;
+      }
+
+      for (var i = 0; i < batch.StagedOutbox.Count; i++)
+      {
+         db.Entry(batch.StagedOutbox[i]).State = EntityState.Unchanged;
+      }
+
+      foreach (var snapshot in batch.HeadSnapshots.Values)
+      {
+         db.Entry(snapshot.Head).State = EntityState.Unchanged;
+      }
+   }
+
+   private static void RestorePreExistingDirtyEntries(
+      DbContext db,
+      List<EfCoreDirtyEntrySnapshot>? snapshots,
+      bool previousAutoDetect)
+   {
+      if (snapshots is null)
+      {
+         return;
+      }
+
+      try
+      {
+         for (var i = 0; i < snapshots.Count; i++)
+         {
+            var snap = snapshots[i];
+            snap.Entry.State = snap.OriginalState;
+
+            if (snap.OriginalState == EntityState.Modified && snap.ModifiedProperties is not null)
+            {
+               foreach (var prop in snap.Entry.Properties)
+               {
+                  prop.IsModified = false;
+               }
+
+               for (var j = 0; j < snap.ModifiedProperties.Count; j++)
+               {
+                  var (prop, originalValue) = snap.ModifiedProperties[j];
+                  prop.OriginalValue = originalValue;
+                  prop.IsModified = true;
+               }
+            }
+         }
+      }
+      finally
+      {
+         db.ChangeTracker.AutoDetectChangesEnabled = previousAutoDetect;
+      }
+   }
+
+   private HashSet<string>? TryGetStaleHeadScopes(DbContext db)
+      => _staleHeadScopes.TryGetValue(db, out var scopes) && scopes.Count > 0 ? scopes : null;
 
    private EfCorePendingAuditBatch? TakePendingBatch(DbContext db)
    {
@@ -473,65 +615,26 @@ public sealed partial class BeskarAuditSaveChangesInterceptor : SaveChangesInter
       return batch;
    }
 
-   private void RollbackPendingBatch(DbContext db)
+   private void RollbackPendingBatch(DbContext db, bool markHeadsStale = false)
    {
       var batch = TakePendingBatch(db);
 
-      if (batch is not null)
+      if (batch is null)
       {
-         RollbackBatch(db, batch);
-      }
-   }
-
-   private static void TrackStagedItem(EfCorePendingAuditBatch batch, in EfCoreStagedAuditItem staged)
-   {
-      batch.StagedEntries.Add(staged.Entry);
-
-      if (staged.Outbox is not null)
-      {
-         batch.StagedOutbox.Add(staged.Outbox);
+         return;
       }
 
-      if (staged.HeadSnapshot is { } headSnapshot)
+      if (markHeadsStale && batch.HeadSnapshots.Count > 0)
       {
-         batch.HeadSnapshots.TryAdd(headSnapshot.Head.ScopeKey, headSnapshot);
-      }
-   }
+         var staleScopes = _staleHeadScopes.GetOrCreateValue(db);
 
-   private static void RollbackBatch(DbContext db, EfCorePendingAuditBatch batch)
-   {
-      for (var i = 0; i < batch.StagedEntries.Count; i++)
-      {
-         db.Entry(batch.StagedEntries[i]).State = EntityState.Detached;
-      }
-
-      for (var i = 0; i < batch.StagedOutbox.Count; i++)
-      {
-         db.Entry(batch.StagedOutbox[i]).State = EntityState.Detached;
-      }
-
-      foreach (var snapshot in batch.HeadSnapshots.Values)
-      {
-         var headEntry = db.Entry(snapshot.Head);
-
-         if (snapshot.WasAdded)
+         foreach (var scopeKey in batch.HeadSnapshots.Keys)
          {
-            headEntry.State = EntityState.Detached;
-         }
-         else
-         {
-            snapshot.Head.LastSequence = snapshot.OriginalLastSequence;
-            snapshot.Head.LastHash = snapshot.OriginalLastHash;
-            snapshot.Head.UpdatedAtUtcTicks = snapshot.OriginalUpdatedAtUtcTicks;
-            snapshot.Head.Version = snapshot.OriginalVersion;
-            headEntry.State = snapshot.OriginalState;
+            staleScopes.Add(scopeKey);
          }
       }
 
-      batch.StagedEntries.Clear();
-      batch.StagedOutbox.Clear();
-      batch.HeadSnapshots.Clear();
-      batch.DeferredAdded.Clear();
+      EfCoreAuditWriteHelper.RollbackBatch(db, batch);
    }
 
    private AuditContextData BuildEnrichedContext()

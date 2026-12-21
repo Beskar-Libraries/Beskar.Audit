@@ -181,11 +181,13 @@ public sealed class EfCoreFactoryAuditSink<TContext> : IAuditSink
 
             if (!headMap.TryGetValue(scopeKey, out var head))
             {
+               var normalizedScope = effective.ScopeKey;
+
                head = new AuditScopeHeadEntity
                {
                   ScopeKey = scopeKey,
-                  ScopeType = effective.ScopeType,
-                  ScopeId = effective.ScopeId,
+                  ScopeType = normalizedScope.ScopeType,
+                  ScopeId = normalizedScope.ScopeId,
                   LastSequence = 0,
                   LastHash = AuditHash.Genesis.Value,
                   UpdatedAtUtcTicks = effective.OccurredAtUtc.UtcTicks,

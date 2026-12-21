@@ -75,7 +75,9 @@ public sealed partial class BeskarAuditSaveChangesInterceptor
                   continue;
                }
 
-               before = null;
+               before = !ArePropertyValuesEqual(property.OriginalValue, property.CurrentValue)
+                  ? property.OriginalValue
+                  : null;
                after = property.CurrentValue;
             }
          }
@@ -132,14 +134,12 @@ public sealed partial class BeskarAuditSaveChangesInterceptor
    {
       foreach (var property in entry.Properties)
       {
-         if (!property.IsModified)
+         if (!property.IsModified || property.Metadata.IsConcurrencyToken)
          {
             continue;
          }
 
-         var policy = ResolveMemberPolicy(property.Metadata, policies);
-
-         if (!ShouldOmitProperty(policy) && !ArePropertyValuesEqual(property.OriginalValue, property.CurrentValue))
+         if (!ArePropertyValuesEqual(property.OriginalValue, property.CurrentValue))
          {
             return true;
          }

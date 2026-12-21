@@ -106,10 +106,59 @@ public sealed class MqttAuditSink : IAuditSink, IDisposable
          return;
       }
 
-      var payloadBytes = AuditMqttWireCodec.SerializeBatch(records);
-      var publishOptions = BuildBatchPublishOptions(records.Count, payloadBytes);
+      if (records.Count <= AuditMqttWireCodec.MaxBatchRecords)
+      {
+         var singlePayload = AuditMqttWireCodec.SerializeBatch(records);
 
-      await PublishCoreAsync(publishOptions, records.Count, ct).ConfigureAwait(false);
+         if (singlePayload.Length <= AuditMqttWireCodec.MaxPayloadBytes)
+         {
+            var singlePublishOptions = BuildBatchPublishOptions(records.Count, singlePayload);
+            await PublishCoreAsync(singlePublishOptions, records.Count, ct).ConfigureAwait(false);
+            return;
+         }
+      }
+
+      await PublishChunkedBatchAsync(records, ct).ConfigureAwait(false);
+   }
+
+   private async ValueTask PublishChunkedBatchAsync(IReadOnlyList<AuditRecord> records, CancellationToken ct)
+   {
+      var chunkBuffer = new ArrayBufferWriter<byte>(Math.Min(65536, AuditMqttWireCodec.MaxPayloadBytes));
+      var recordBuffer = new ArrayBufferWriter<byte>(1024);
+      var chunkCount = 0;
+
+      for (var i = 0; i < records.Count; i++)
+      {
+         recordBuffer.ResetWrittenCount();
+         AuditMqttWireCodec.WriteRecord(recordBuffer, records[i]);
+
+         var lineLength = recordBuffer.WrittenCount + 1;
+
+         if (chunkCount > 0
+            && (chunkCount >= AuditMqttWireCodec.MaxBatchRecords
+               || chunkBuffer.WrittenCount + lineLength > AuditMqttWireCodec.MaxPayloadBytes))
+         {
+            var chunkPayload = chunkBuffer.WrittenSpan.ToArray();
+            var chunkOptions = BuildBatchPublishOptions(chunkCount, chunkPayload);
+            await PublishCoreAsync(chunkOptions, chunkCount, ct).ConfigureAwait(false);
+
+            chunkBuffer.ResetWrittenCount();
+            chunkCount = 0;
+         }
+
+         var span = chunkBuffer.GetSpan(lineLength);
+         recordBuffer.WrittenSpan.CopyTo(span);
+         span[recordBuffer.WrittenCount] = (byte)'\n';
+         chunkBuffer.Advance(lineLength);
+         chunkCount++;
+      }
+
+      if (chunkCount > 0)
+      {
+         var chunkPayload = chunkBuffer.WrittenSpan.ToArray();
+         var chunkOptions = BuildBatchPublishOptions(chunkCount, chunkPayload);
+         await PublishCoreAsync(chunkOptions, chunkCount, ct).ConfigureAwait(false);
+      }
    }
 
    /// <inheritdoc />
