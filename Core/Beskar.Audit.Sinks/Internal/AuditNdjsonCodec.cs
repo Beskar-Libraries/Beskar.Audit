@@ -49,7 +49,10 @@ internal static class AuditNdjsonCodec
       destination.Advance(1);
    }
 
-   public static bool TryDeserializeLine(ReadOnlySpan<byte> utf8Line, out AuditRecord? record)
+   public static bool TryDeserializeLine(
+      ReadOnlySpan<byte> utf8Line,
+      out AuditRecord? record,
+      bool rejectUndefinedSeverity = false)
    {
       record = null;
 
@@ -153,7 +156,20 @@ internal static class AuditNdjsonCodec
                }
 
                var rawSeverity = (AuditSeverity)rawSeverityByte;
-               severity = rawSeverity.IsFastDefined() ? rawSeverity : AuditSeverity.Info;
+
+               if (!rawSeverity.IsFastDefined())
+               {
+                  if (rejectUndefinedSeverity)
+                  {
+                     return false;
+                  }
+
+                  severity = AuditSeverity.Info;
+               }
+               else
+               {
+                  severity = rawSeverity;
+               }
             }
             else if (reader.ValueTextEquals("st"u8))
             {

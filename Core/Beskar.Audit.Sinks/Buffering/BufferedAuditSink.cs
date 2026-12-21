@@ -12,6 +12,8 @@ namespace Beskar.Audit.Sinks.Buffering;
 /// </summary>
 public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
 {
+   private static readonly TimeSpan MaxCancelAfterDelay = TimeSpan.FromMilliseconds(int.MaxValue);
+
    private readonly IAuditSink _inner;
    private readonly BufferedAuditSinkOptions _options;
    private readonly Channel<AuditRecord> _channel;
@@ -24,6 +26,8 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
    private TaskCompletionSource _progressSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
    private long _enqueuedCount;
    private long _processedCount;
+   private long _flushRequestedTarget;
+   private bool _completing;
    private long _droppedCount;
    private int _disposed;
 
@@ -100,7 +104,7 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
       }
       catch
       {
-         Interlocked.Decrement(ref _enqueuedCount);
+         Interlocked.Increment(ref _processedCount);
          SignalProgress();
          throw;
       }
@@ -120,6 +124,11 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
             if (Volatile.Read(ref _processedCount) >= target || _workerTask.IsCompleted)
             {
                break;
+            }
+
+            if (target > _flushRequestedTarget)
+            {
+               _flushRequestedTarget = target;
             }
 
             waitTask = _progressSignal.Task;
@@ -143,7 +152,7 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
    public async Task CompleteAndFlushAsync(CancellationToken ct = default)
    {
       _channel.Writer.TryComplete();
-      CancelWake();
+      MarkCompletingAndCancelWake();
       await _workerTask.WaitAsync(ct).ConfigureAwait(false);
 
       if (_inner is IAuditFlushableSink flushable)
@@ -161,7 +170,7 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
       }
 
       _channel.Writer.TryComplete();
-      CancelWake();
+      MarkCompletingAndCancelWake();
 
       try
       {
@@ -213,16 +222,14 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
                   break;
                }
 
-               var wakeToken = CaptureWakeToken();
-
-               if (wakeToken.IsCancellationRequested)
+               if (!TryAcquireWakeToken(out var wakeToken))
                {
-                  ResetWakeToken();
                   break;
                }
 
                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token, wakeToken);
-               linkedCts.CancelAfter(remaining);
+               var waitDuration = remaining > MaxCancelAfterDelay ? MaxCancelAfterDelay : remaining;
+               linkedCts.CancelAfter(waitDuration);
 
                try
                {
@@ -233,7 +240,7 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
                }
                catch (OperationCanceledException) when (!_shutdownCts.IsCancellationRequested)
                {
-                  ResetWakeToken();
+                  ResetWakeTokenIfIdle();
                   break;
                }
             }
@@ -246,6 +253,7 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
       }
       catch (OperationCanceledException)
       {
+         // ignored
       }
 
       batch.Clear();
@@ -287,18 +295,33 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
       }
    }
 
-   private CancellationToken CaptureWakeToken()
+   private bool TryAcquireWakeToken(out CancellationToken token)
    {
       using (_flushGate.EnterScope())
       {
-         return _wakeCtsDisposed ? CancellationToken.None : _wakeCts.Token;
+         if (_completing || Volatile.Read(ref _processedCount) < _flushRequestedTarget)
+         {
+            token = CancellationToken.None;
+            return false;
+         }
+
+         if (!_wakeCtsDisposed && _wakeCts.IsCancellationRequested)
+         {
+            _wakeCts.Dispose();
+            _wakeCts = new CancellationTokenSource();
+         }
+
+         token = _wakeCtsDisposed ? CancellationToken.None : _wakeCts.Token;
+         return true;
       }
    }
 
-   private void CancelWake()
+   private void MarkCompletingAndCancelWake()
    {
       using (_flushGate.EnterScope())
       {
+         _completing = true;
+
          if (!_wakeCtsDisposed && !_wakeCts.IsCancellationRequested)
          {
             _wakeCts.Cancel();
@@ -306,11 +329,14 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
       }
    }
 
-   private void ResetWakeToken()
+   private void ResetWakeTokenIfIdle()
    {
       using (_flushGate.EnterScope())
       {
-         if (!_wakeCtsDisposed && _wakeCts.IsCancellationRequested)
+         if (!_completing
+            && !_wakeCtsDisposed
+            && _wakeCts.IsCancellationRequested
+            && Volatile.Read(ref _processedCount) >= _flushRequestedTarget)
          {
             _wakeCts.Dispose();
             _wakeCts = new CancellationTokenSource();
@@ -324,6 +350,15 @@ public sealed class BufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
 
       using (_flushGate.EnterScope())
       {
+         if (!_completing
+            && !_wakeCtsDisposed
+            && _wakeCts.IsCancellationRequested
+            && Volatile.Read(ref _processedCount) >= _flushRequestedTarget)
+         {
+            _wakeCts.Dispose();
+            _wakeCts = new CancellationTokenSource();
+         }
+
          previous = _progressSignal;
          _progressSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
       }

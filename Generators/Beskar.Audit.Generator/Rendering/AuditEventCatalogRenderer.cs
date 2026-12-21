@@ -53,6 +53,7 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
 
       var entityMap = CollectEntityExtractors(distinct);
       var propertyAliases = CollectPropertyAliases(distinct);
+      var personalDataFields = CollectPersonalDataFields(distinct);
 
       var writer = new CodeTextWriter(stackalloc char[2048], stackalloc char[128]);
 
@@ -63,7 +64,7 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
          writer.WriteNamespace("Beskar.Audit.Generated");
 
          writer.WriteLine("/// <summary>Zero-reflection compile-time catalog, localized formatter, and entity extractor factory for all [AuditEvent] types in this assembly.</summary>");
-         writer.WriteLine("public static class AuditEventCatalog");
+         writer.WriteLine("internal static class AuditEventCatalog");
          writer.OpenBody();
 
          WriteMetadataProperties(ref writer, distinct, eventLanguages, sortedLanguages);
@@ -71,9 +72,11 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
          WriteFormatRecordMethods(ref writer, distinct);
          WriteAcceptLanguageMethod(ref writer);
          WriteTranslationCoverageMethods(ref writer);
-         WriteFormatRecordLocalizedMethod(ref writer, propertyAliases.Count > 0);
+         WriteFormatRecordLocalizedMethod(ref writer, propertyAliases.Count > 0, personalDataFields.Count > 0);
          WriteEntityExtractorFactory(ref writer, entityMap);
          WriteResolvePropertyAlias(ref writer, propertyAliases);
+         WriteIsPersonalDataField(ref writer, personalDataFields);
+         WriteFindPlaceholderEnd(ref writer);
          WriteNestedAdapters(ref writer, entityMap);
 
          writer.CloseBody();
@@ -197,7 +200,7 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
       writer.WriteLine();
    }
 
-   private static void WriteFormatRecordMethods(ref CodeTextWriter writer, List<AuditEventSpec> distinct)
+   private void WriteFormatRecordMethods(ref CodeTextWriter writer, List<AuditEventSpec> distinct)
    {
       writer.WriteLine("public static string? FormatRecord(");
       writer.UpIndent();
@@ -219,15 +222,32 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
       for (var i = 0; i < distinct.Count; i++)
       {
          var ev = distinct[i];
+         var merged = AuditCodeFormattingHelper.MergeEventTemplates(ev, Localization, out _);
+         var hasPersistedFormatter = AuditCodeFormattingHelper.GetNonStringProtectedTemplateProperties(ev, merged).Count > 0;
          var varName = $"__ev_{i.ToString(CultureInfo.InvariantCulture)}";
 
          writer.WriteLineInterpolated($"case {AuditCodeFormattingHelper.FormatLiteral(ev.Code)}:");
          writer.UpIndent();
-         writer.WriteLineInterpolated($"if (record.TryReadPayload<{ev.FullTypeName}>(out var {varName}, upcasters, protector))");
-         writer.OpenBody();
-         writer.WriteLineInterpolated($"return {varName}.FormatMessage(language, effRedactor, isPersistedRead: true, revealPersonalData: revealPii) ?? record.Message;");
-         writer.CloseBody();
-         writer.WriteLine("return record.Message;");
+
+         if (hasPersistedFormatter)
+         {
+            var utf8Var = $"__utf8_{i.ToString(CultureInfo.InvariantCulture)}";
+            writer.WriteLineInterpolated($"var {utf8Var} = record.PayloadUtf8;");
+            writer.WriteLineInterpolated($"if (upcasters is not null && record.EventVersion < {ev.FullTypeName}.EventVersion)");
+            writer.OpenBody();
+            writer.WriteLineInterpolated($"{utf8Var} = upcasters.Upcast(record.EventCode, record.EventVersion, {ev.FullTypeName}.EventVersion, {utf8Var});");
+            writer.CloseBody();
+            writer.WriteLineInterpolated($"return {ev.FullTypeName}.__FormatPersisted({utf8Var}.Span, language, effRedactor, protector) ?? record.Message;");
+         }
+         else
+         {
+            writer.WriteLineInterpolated($"if (record.TryReadPayload<{ev.FullTypeName}>(out var {varName}, upcasters, protector))");
+            writer.OpenBody();
+            writer.WriteLineInterpolated($"return {varName}.FormatMessage(language, effRedactor, isPersistedRead: true, revealPersonalData: revealPii) ?? record.Message;");
+            writer.CloseBody();
+            writer.WriteLine("return record.Message;");
+         }
+
          writer.DownIndent();
       }
 
@@ -342,7 +362,10 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
       writer.WriteLine();
    }
 
-   private static void WriteFormatRecordLocalizedMethod(ref CodeTextWriter writer, bool hasPropertyAliases)
+   private static void WriteFormatRecordLocalizedMethod(
+      ref CodeTextWriter writer,
+      bool hasPropertyAliases,
+      bool hasPersonalDataFields)
    {
       writer.WriteLine("public static string FormatRecordLocalized(");
       writer.UpIndent();
@@ -410,7 +433,16 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
       writer.WriteLine();
       writer.WriteLine("if (value is not null)");
       writer.OpenBody();
-      writer.WriteLine("if (value.StartsWith(\"enc:v1:\", global::System.StringComparison.Ordinal))");
+
+      if (hasPersonalDataFields)
+      {
+         writer.WriteLine("if (IsPersonalDataField(record.EventCode, key) || value.StartsWith(\"enc:v1:\", global::System.StringComparison.Ordinal))");
+      }
+      else
+      {
+         writer.WriteLine("if (value.StartsWith(\"enc:v1:\", global::System.StringComparison.Ordinal))");
+      }
+
       writer.OpenBody();
       writer.WriteLine("value = protector is not null ? (protector.Unprotect(key, value) ?? \"[ERASED]\") : \"[PERSONAL_DATA]\";");
       writer.CloseBody();
@@ -439,7 +471,7 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
       writer.WriteLine("continue;");
       writer.CloseBody();
       writer.WriteLine();
-      writer.WriteLine("var end = tpl.IndexOf('}', index + 1);");
+      writer.WriteLine("var end = FindPlaceholderEnd(tpl, index + 1);");
       writer.WriteLine();
       writer.WriteLine("if (end > index + 1)");
       writer.OpenBody();
@@ -589,6 +621,61 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
       writer.CloseBody();
       writer.WriteLine();
       writer.WriteLine("return null;");
+      writer.CloseBody();
+      writer.WriteLine();
+   }
+
+   private static void WriteIsPersonalDataField(
+      ref CodeTextWriter writer,
+      List<(string EventCode, List<string> JsonNames)> personalDataFields)
+   {
+      if (personalDataFields.Count == 0)
+      {
+         return;
+      }
+
+      writer.WriteLine("private static bool IsPersonalDataField(string eventCode, string jsonKey)");
+      writer.OpenBody();
+      writer.WriteLine("switch (eventCode)");
+      writer.OpenBody();
+
+      for (var i = 0; i < personalDataFields.Count; i++)
+      {
+         var (eventCode, fields) = personalDataFields[i];
+         writer.WriteLineInterpolated($"case {AuditCodeFormattingHelper.FormatLiteral(eventCode)}:");
+         writer.UpIndent();
+
+         for (var j = 0; j < fields.Count; j++)
+         {
+            writer.WriteLineInterpolated(
+               $"if (string.Equals(jsonKey, {AuditCodeFormattingHelper.FormatLiteral(fields[j])}, global::System.StringComparison.OrdinalIgnoreCase)) return true;");
+         }
+
+         writer.WriteLine("return false;");
+         writer.DownIndent();
+      }
+
+      writer.CloseBody();
+      writer.WriteLine();
+      writer.WriteLine("return false;");
+      writer.CloseBody();
+      writer.WriteLine();
+   }
+
+   private static void WriteFindPlaceholderEnd(ref CodeTextWriter writer)
+   {
+      writer.WriteLine("private static int FindPlaceholderEnd(string template, int start)");
+      writer.OpenBody();
+      writer.WriteLine("if (start >= template.Length) return -1;");
+      writer.WriteLine("var first = template[start];");
+      writer.WriteLine("if (!(char.IsLetter(first) || first == '_')) return -1;");
+      writer.WriteLine("for (var i = start + 1; i < template.Length; i++)");
+      writer.OpenBody();
+      writer.WriteLine("var ch = template[i];");
+      writer.WriteLine("if (ch == '}') return i;");
+      writer.WriteLine("if (!(char.IsLetterOrDigit(ch) || ch == '_' || ch == '-' || ch == '.')) return -1;");
+      writer.CloseBody();
+      writer.WriteLine("return -1;");
       writer.CloseBody();
       writer.WriteLine();
    }
@@ -814,7 +901,7 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
          {
             var p = props[j];
 
-            if (p.IsIgnored || string.IsNullOrWhiteSpace(p.EntityType))
+            if (p.IsIgnored || p.IsRedacted || p.IsHashed || p.IsPersonalData || string.IsNullOrWhiteSpace(p.EntityType))
             {
                continue;
             }
@@ -885,6 +972,49 @@ internal sealed class AuditEventCatalogRenderer(SourceProductionContext context)
          if (aliases is not null)
          {
             result.Add((ev.Code, aliases));
+         }
+      }
+
+      return result;
+   }
+
+   private static List<(string EventCode, List<string> JsonNames)> CollectPersonalDataFields(
+      List<AuditEventSpec> distinct)
+   {
+      var result = new List<(string EventCode, List<string> JsonNames)>();
+
+      for (var i = 0; i < distinct.Count; i++)
+      {
+         var ev = distinct[i];
+         var props = ev.Properties.Array;
+         List<string>? names = null;
+         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+         for (var j = 0; j < props.Length; j++)
+         {
+            var p = props[j];
+
+            if (p.IsIgnored || !p.IsPersonalData)
+            {
+               continue;
+            }
+
+            names ??= [];
+
+            if (seen.Add(p.JsonName))
+            {
+               names.Add(p.JsonName);
+            }
+
+            if (seen.Add(p.Name))
+            {
+               names.Add(p.Name);
+            }
+         }
+
+         if (names is not null)
+         {
+            result.Add((ev.Code, names));
          }
       }
 

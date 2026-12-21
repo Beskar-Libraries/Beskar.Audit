@@ -13,6 +13,11 @@ internal static class PostgresIdentifierFormatter
          throw new ArgumentException("PostgreSQL identifier cannot be empty or whitespace.", nameof(identifier));
       }
 
+      if (identifier.IndexOf('\0') >= 0)
+      {
+         throw new ArgumentException("PostgreSQL identifier cannot contain NUL characters.", nameof(identifier));
+      }
+
       var writer = new BufferWriter<char>(stackalloc char[StackCharThreshold]);
 
       try
@@ -30,9 +35,19 @@ internal static class PostgresIdentifierFormatter
    {
       ArgumentException.ThrowIfNullOrWhiteSpace(tableName);
 
+      if (tableName.IndexOf('\0') >= 0)
+      {
+         throw new ArgumentException("PostgreSQL identifier cannot contain NUL characters.", nameof(tableName));
+      }
+
       if (string.IsNullOrWhiteSpace(schema))
       {
          return QuoteIdentifier(tableName.AsSpan());
+      }
+
+      if (schema.IndexOf('\0') >= 0)
+      {
+         throw new ArgumentException("PostgreSQL identifier cannot contain NUL characters.", nameof(schema));
       }
 
       var writer = new BufferWriter<char>(stackalloc char[StackCharThreshold]);
@@ -54,6 +69,11 @@ internal static class PostgresIdentifierFormatter
    public static string FormatColumn(string pascalName, bool useSnakeCase)
    {
       ArgumentException.ThrowIfNullOrWhiteSpace(pascalName);
+
+      if (pascalName.IndexOf('\0') >= 0)
+      {
+         throw new ArgumentException("PostgreSQL identifier cannot contain NUL characters.", nameof(pascalName));
+      }
 
       if (!useSnakeCase)
       {

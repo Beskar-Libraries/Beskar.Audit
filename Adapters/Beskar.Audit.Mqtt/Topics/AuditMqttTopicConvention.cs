@@ -188,11 +188,13 @@ public sealed class AuditMqttTopicConvention
 
    private void WriteRecordTopic(ref BufferWriter<char> writer, AuditRecord record)
    {
+      var scope = record.ScopeKey;
+
       writer.Write(TopicPrefix.AsSpan());
       writer.Add('/');
-      WriteSanitizedSegment(ref writer, record.ScopeType.AsSpan(), DefaultScopeType.AsSpan());
+      WriteSanitizedSegment(ref writer, scope.ScopeType.AsSpan(), DefaultScopeType.AsSpan());
       writer.Add('/');
-      WriteSanitizedSegment(ref writer, record.ScopeId.AsSpan(), DefaultScopeId.AsSpan());
+      WriteSanitizedSegment(ref writer, scope.ScopeId.AsSpan(), DefaultScopeId.AsSpan());
       writer.Add('/');
       WriteSanitizedSegment(ref writer, record.Category.AsSpan(), DefaultCategory.AsSpan());
       writer.Add('/');
@@ -266,6 +268,11 @@ public sealed class AuditMqttTopicConvention
       if (trimmed.IndexOfAny('+', '#', '\0') >= 0)
       {
          throw new ArgumentException("TopicPrefix must not contain MQTT wildcards ('+', '#') or NUL characters.", nameof(topicPrefix));
+      }
+
+      if (trimmed[0] == '$')
+      {
+         throw new ArgumentException("TopicPrefix must not start with '$' because MQTT brokers exclude '$'-prefixed topics from wildcard subscriptions.", nameof(topicPrefix));
       }
 
       if (trimmed.Contains("//".AsSpan(), StringComparison.Ordinal))

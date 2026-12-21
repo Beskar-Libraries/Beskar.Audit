@@ -5,8 +5,8 @@
       <ImplicitUsings>enable</ImplicitUsings>
       <Nullable>enable</Nullable>
 
-      <Version>11.0.2</Version>
-      <FileVersion>11.0.2</FileVersion>
+      <Version>11.0.3</Version>
+      <FileVersion>11.0.3</FileVersion>
       <AssemblyVersion>11.0.0</AssemblyVersion>
    </PropertyGroup>
 

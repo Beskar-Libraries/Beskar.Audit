@@ -34,7 +34,7 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
          writer.WriteNamespace("Beskar.Audit.Generated");
 
          writer.WriteLine("/// <summary>Zero-allocation source-generated fluent recording helpers and domain-scoped facades.</summary>");
-         writer.WriteLine("public static class AuditRecorderExtensions");
+         writer.WriteLine("internal static class AuditRecorderExtensions");
          writer.OpenBody();
 
          writer.WriteLine("extension(global::Beskar.Audit.Contracts.Interfaces.IAuditRecorder recorder)");
@@ -73,7 +73,7 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
 
          var paramDecls = new List<string>();
          var ctorArgs = new List<string>();
-         var usedParams = new HashSet<string>(StringComparer.Ordinal) { "recorder" };
+         var usedParams = new HashSet<string>(StringComparer.Ordinal) { "recorder", "__ev" };
          var ctorParams = ev.ConstructorParameters.Array;
 
          for (var j = 0; j < ctorParams.Length; j++)
@@ -153,7 +153,7 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
 
          writer.WriteLine();
          writer.WriteLineInterpolated($"/// <summary>Zero-allocation domain audit facade bound to a specific <c>{xmlScope}</c> scope.</summary>");
-         writer.WriteLineInterpolated($"public readonly struct {structName}");
+         writer.WriteLineInterpolated($"internal readonly struct {structName}");
          writer.OpenBody();
 
          writer.WriteLine("private readonly global::Beskar.Audit.Contracts.Interfaces.IAuditRecorder _recorder;");
@@ -186,7 +186,7 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
          writer.WriteLine("string? subjectId = null,");
          writer.WriteLine("global::System.Threading.CancellationToken ct = default)");
          writer.WriteLine("where TDiff : global::Beskar.Audit.Contracts.Interfaces.IAuditDiffable<TDiff>");
-         writer.WriteLineInterpolated($"=> _recorder.RecordDiffAsync({scopeLiteral}, global::System.Convert.ToString(ScopeId, global::System.Globalization.CultureInfo.InvariantCulture), actorId, targetId, in before, in after, extraFields, message, recordWhenUnchanged, subjectId, ct);");
+         writer.WriteLineInterpolated($"=> _recorder.RecordDiffAsync({scopeLiteral}, global::System.Convert.ToString((object?)ScopeId, global::System.Globalization.CultureInfo.InvariantCulture), actorId, targetId, in before, in after, extraFields, message, recordWhenUnchanged, subjectId, ct);");
          writer.DownIndent();
          writer.WriteLine();
 
@@ -200,7 +200,7 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
          writer.WriteLine("global::Beskar.Audit.Contracts.Enums.AuditSeverity severity = global::Beskar.Audit.Contracts.Enums.AuditSeverity.Info,");
          writer.WriteLine("string? category = null,");
          writer.WriteLine("global::System.Threading.CancellationToken ct = default)");
-         writer.WriteLineInterpolated($"=> _recorder.RecordRawAsync(eventCode, {scopeLiteral}, global::System.Convert.ToString(ScopeId, global::System.Globalization.CultureInfo.InvariantCulture), actorId, targetId, fields, message, severity, category, ct);");
+         writer.WriteLineInterpolated($"=> _recorder.RecordRawAsync(eventCode, {scopeLiteral}, global::System.Convert.ToString((object?)ScopeId, global::System.Globalization.CultureInfo.InvariantCulture), actorId, targetId, fields, message, severity, category, ct);");
          writer.DownIndent();
          writer.WriteLine();
 
@@ -211,7 +211,7 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
          writer.WriteLine("string? targetId = null,");
          writer.WriteLine("string? category = null,");
          writer.WriteLine("global::Beskar.Audit.Contracts.Enums.AuditSeverity severity = global::Beskar.Audit.Contracts.Enums.AuditSeverity.Info)");
-         writer.WriteLineInterpolated($"=> _recorder.BeginOperation(operationName, {scopeLiteral}, global::System.Convert.ToString(ScopeId, global::System.Globalization.CultureInfo.InvariantCulture), actorId, targetId, category, severity);");
+         writer.WriteLineInterpolated($"=> _recorder.BeginOperation(operationName, {scopeLiteral}, global::System.Convert.ToString((object?)ScopeId, global::System.Globalization.CultureInfo.InvariantCulture), actorId, targetId, category, severity);");
          writer.DownIndent();
 
          writer.CloseBody();
@@ -220,14 +220,25 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
 
    private static void WriteFacadeEventMethods(ref CodeTextWriter writer, AuditScopeGroup group)
    {
-      var usedMethods = new HashSet<string>(StringComparer.Ordinal);
+      var usedMethods = new HashSet<string>(StringComparer.Ordinal)
+      {
+         "RecordDiffAsync",
+         "RecordRawAsync",
+         "BeginOperation",
+         "Equals",
+         "GetHashCode",
+         "ToString",
+         "GetType"
+      };
 
       for (var i = 0; i < group.Events.Count; i++)
       {
          var ev = group.Events[i];
          var trimmed = AuditCodeFormattingHelper.StripSuffix(ev.Header.SelfTypeName, "Event");
 
-         if (trimmed.StartsWith(group.ScopeTypePascal, StringComparison.Ordinal) && trimmed.Length > group.ScopeTypePascal.Length)
+         if (trimmed.StartsWith(group.ScopeTypePascal, StringComparison.Ordinal)
+            && trimmed.Length > group.ScopeTypePascal.Length
+            && (char.IsLetter(trimmed[group.ScopeTypePascal.Length]) || trimmed[group.ScopeTypePascal.Length] == '_'))
          {
             trimmed = trimmed.Substring(group.ScopeTypePascal.Length);
          }
@@ -246,7 +257,7 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
 
          var paramDecls = new List<string>();
          var ctorArgs = new List<string>();
-         var usedParams = new HashSet<string>(StringComparer.Ordinal);
+         var usedParams = new HashSet<string>(StringComparer.Ordinal) { "__ev", "_recorder", "ScopeId", "ScopeType" };
          var ctorParams = ev.ConstructorParameters.Array;
 
          for (var j = 0; j < ctorParams.Length; j++)
@@ -255,7 +266,7 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
 
             if (cp.IsScopeParameter)
             {
-               ctorArgs.Add("ScopeId");
+               ctorArgs.Add("this.ScopeId");
                continue;
             }
 
@@ -289,7 +300,7 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
          writer.DownIndent();
          writer.OpenBody();
          writer.WriteLineInterpolated($"var __ev = new {ev.FullTypeName}({string.Join(", ", ctorArgs)});");
-         writer.WriteLineInterpolated($"return _recorder.RecordAsync(in __ev, {extraName}, {sevName}, {ctName});");
+         writer.WriteLineInterpolated($"return this._recorder.RecordAsync(in __ev, {extraName}, {sevName}, {ctName});");
          writer.CloseBody();
          writer.WriteLine();
       }
@@ -343,14 +354,21 @@ internal sealed class AuditRecorderExtensionsRenderer(SourceProductionContext co
 
          var props = ev.Properties.Array;
          string? explicitScopeType = null;
+         var scopeProtected = false;
 
          for (var j = 0; j < props.Length; j++)
          {
             if (props[j].IsScope)
             {
                explicitScopeType = props[j].ExplicitScopeType;
+               scopeProtected = props[j].IsIgnored || props[j].IsRedacted || props[j].IsHashed || props[j].IsPersonalData;
                break;
             }
+         }
+
+         if (scopeProtected)
+         {
+            continue;
          }
 
          var scopeRaw = explicitScopeType ?? ev.DefaultScopeType ?? ev.Category;

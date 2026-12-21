@@ -23,8 +23,11 @@ public sealed class BurstDeduplicatingAuditSink(
    private readonly IAuditSink _inner = inner ?? throw new ArgumentNullException(nameof(inner));
    private readonly BurstDeduplicatingAuditSinkOptions _options = options ?? new BurstDeduplicatingAuditSinkOptions();
    private readonly Dictionary<string, AuditBurstBucket> _buckets = new(StringComparer.Ordinal);
+   private readonly List<AuditRecord> _pendingSummaries = [];
    private readonly Lock _lock = new();
 
+   private TaskCompletionSource? _inFlightDrained;
+   private int _inFlightWrites;
    private long _totalCoalesced;
    private int _disposed;
 
@@ -35,45 +38,73 @@ public sealed class BurstDeduplicatingAuditSink(
    public async ValueTask WriteAsync(AuditRecord record, CancellationToken ct = default)
    {
       ArgumentNullException.ThrowIfNull(record);
-      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
       if (record.Severity >= _options.BypassMinSeverity)
       {
-         await _inner.WriteAsync(record, ct).ConfigureAwait(false);
+         EnterInFlightWrite();
+
+         try
+         {
+            await _inner.WriteAsync(record, ct).ConfigureAwait(false);
+         }
+         finally
+         {
+            ExitInFlightWrite();
+         }
+
          return;
       }
 
-      var now = _options.TimeProvider.GetUtcNow();
       var key = _options.KeySelector?.Invoke(record) ?? BuildDefaultKey(record);
 
       List<AuditRecord>? toEmit = null;
       var emitCurrentImmediately = false;
+      AuditBurstBucket? createdBucket = null;
 
       using (_lock.EnterScope())
       {
          ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+         var now = _options.TimeProvider.GetUtcNow();
+
+         if (_pendingSummaries.Count > 0)
+         {
+            toEmit = [.. _pendingSummaries];
+            _pendingSummaries.Clear();
+         }
 
          if (_buckets.TryGetValue(key, out var existing))
          {
             if ((now - existing.WindowStartUtc) < _options.Window)
             {
                existing.SuppressedCount++;
-               existing.LastSeenUtc = now;
+
+               if (now > existing.LastSeenUtc)
+               {
+                  existing.LastSeenUtc = now;
+               }
+
                Interlocked.Increment(ref _totalCoalesced);
-               return;
-            }
 
-            if (existing.SuppressedCount > 0)
+               if (toEmit is null)
+               {
+                  return;
+               }
+            }
+            else
             {
-               toEmit ??= [];
-               toEmit.Add(BuildCoalescedSummary(existing, now));
-            }
+               if (existing.SuppressedCount > 0)
+               {
+                  toEmit ??= [];
+                  toEmit.Add(BuildCoalescedSummary(existing, now));
+               }
 
-            existing.Template = record;
-            existing.WindowStartUtc = now;
-            existing.LastSeenUtc = now;
-            existing.SuppressedCount = 0;
-            emitCurrentImmediately = true;
+               existing.Template = record;
+               existing.WindowStartUtc = now;
+               existing.LastSeenUtc = now;
+               existing.SuppressedCount = 0;
+               emitCurrentImmediately = true;
+            }
          }
          else
          {
@@ -84,24 +115,60 @@ public sealed class BurstDeduplicatingAuditSink(
 
             if (_buckets.Count < _options.MaxTrackedKeys)
             {
-               _buckets[key] = new AuditBurstBucket(record, now);
+               createdBucket = new AuditBurstBucket(record, now);
+               _buckets[key] = createdBucket;
             }
 
             emitCurrentImmediately = true;
          }
+
+         _inFlightWrites++;
       }
 
-      if (toEmit is { Count: > 0 })
+      try
       {
-         for (var i = 0; i < toEmit.Count; i++)
+         if (toEmit is { Count: > 0 })
          {
-            await _inner.WriteAsync(toEmit[i], ct).ConfigureAwait(false);
+            for (var i = 0; i < toEmit.Count; i++)
+            {
+               try
+               {
+                  await _inner.WriteAsync(toEmit[i], ct).ConfigureAwait(false);
+               }
+               catch
+               {
+                  RestorePendingSummaries(toEmit, i);
+
+                  if (createdBucket is not null)
+                  {
+                     RemovePhantomBucket(key, createdBucket);
+                  }
+
+                  throw;
+               }
+            }
+         }
+
+         if (emitCurrentImmediately)
+         {
+            try
+            {
+               await _inner.WriteAsync(record, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+               if (createdBucket is not null)
+               {
+                  RemovePhantomBucket(key, createdBucket);
+               }
+
+               throw;
+            }
          }
       }
-
-      if (emitCurrentImmediately)
+      finally
       {
-         await _inner.WriteAsync(record, ct).ConfigureAwait(false);
+         ExitInFlightWrite();
       }
    }
 
@@ -119,11 +186,18 @@ public sealed class BurstDeduplicatingAuditSink(
    /// <summary>Flushes pending coalesced summary records and returns the number of summaries emitted.</summary>
    public async ValueTask<int> FlushSummariesAsync(bool flushAll = true, CancellationToken ct = default)
    {
-      var now = _options.TimeProvider.GetUtcNow();
       List<AuditRecord>? toEmit = null;
 
       using (_lock.EnterScope())
       {
+         var now = _options.TimeProvider.GetUtcNow();
+
+         if (_pendingSummaries.Count > 0)
+         {
+            toEmit = [.. _pendingSummaries];
+            _pendingSummaries.Clear();
+         }
+
          if (flushAll)
          {
             foreach (var bucket in _buckets.Values)
@@ -145,7 +219,16 @@ public sealed class BurstDeduplicatingAuditSink(
 
       if (toEmit is { Count: > 0 })
       {
-         await _inner.WriteBatchAsync(toEmit, ct).ConfigureAwait(false);
+         try
+         {
+            await _inner.WriteBatchAsync(toEmit, ct).ConfigureAwait(false);
+         }
+         catch
+         {
+            RestorePendingSummaries(toEmit, 0);
+            throw;
+         }
+
          return toEmit.Count;
       }
 
@@ -153,14 +236,81 @@ public sealed class BurstDeduplicatingAuditSink(
    }
 
    /// <inheritdoc />
-   public ValueTask DisposeAsync()
+   public async ValueTask DisposeAsync()
    {
-      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      Task? drainTask = null;
+
+      using (_lock.EnterScope())
       {
-         return ValueTask.CompletedTask;
+         if (Interlocked.Exchange(ref _disposed, 1) != 0)
+         {
+            return;
+         }
+
+         if (_inFlightWrites > 0)
+         {
+            _inFlightDrained ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            drainTask = _inFlightDrained.Task;
+         }
       }
 
-      return FlushAsync(CancellationToken.None);
+      if (drainTask is not null)
+      {
+         await drainTask.ConfigureAwait(false);
+      }
+
+      await FlushAsync(CancellationToken.None).ConfigureAwait(false);
+   }
+
+   private void EnterInFlightWrite()
+   {
+      using (_lock.EnterScope())
+      {
+         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+         _inFlightWrites++;
+      }
+   }
+
+   private void ExitInFlightWrite()
+   {
+      TaskCompletionSource? signal = null;
+
+      using (_lock.EnterScope())
+      {
+         _inFlightWrites--;
+
+         if (_inFlightWrites == 0 && _inFlightDrained is not null)
+         {
+            signal = _inFlightDrained;
+            _inFlightDrained = null;
+         }
+      }
+
+      signal?.TrySetResult();
+   }
+
+   private void RestorePendingSummaries(List<AuditRecord> unsent, int startIndex)
+   {
+      using (_lock.EnterScope())
+      {
+         for (var i = startIndex; i < unsent.Count; i++)
+         {
+            _pendingSummaries.Add(unsent[i]);
+         }
+      }
+   }
+
+   private void RemovePhantomBucket(string key, AuditBurstBucket createdBucket)
+   {
+      using (_lock.EnterScope())
+      {
+         if (_buckets.TryGetValue(key, out var current)
+            && ReferenceEquals(current, createdBucket)
+            && current.SuppressedCount == 0)
+         {
+            _buckets.Remove(key);
+         }
+      }
    }
 
    private void PruneExpiredLocked(DateTimeOffset now, ref List<AuditRecord>? toEmit)
@@ -287,14 +437,16 @@ public sealed class BurstDeduplicatingAuditSink(
 
    private static void AppendKeyPart(IncrementalHash hash, string? value)
    {
+      Span<byte> lengthPrefix = stackalloc byte[4];
+
       if (value is null)
       {
-         hash.AppendData("\0"u8);
+         BinaryPrimitives.WriteInt32BigEndian(lengthPrefix, -1);
+         hash.AppendData(lengthPrefix);
          return;
       }
 
       var byteCount = Encoding.UTF8.GetByteCount(value);
-      Span<byte> lengthPrefix = stackalloc byte[4];
 
       BinaryPrimitives.WriteInt32BigEndian(lengthPrefix, byteCount);
       hash.AppendData(lengthPrefix);

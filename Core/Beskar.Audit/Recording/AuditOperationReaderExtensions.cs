@@ -44,6 +44,11 @@ public static class AuditOperationReaderExtensions
 
          await foreach (var record in reader.QueryAsync(query, ct).ConfigureAwait(false))
          {
+            if (scope.HasValue && !record.ScopeKey.Equals(scope.Value))
+            {
+               continue;
+            }
+
             var matchesOperation = record.OperationId == operationId
                || string.Equals(record.CorrelationId, correlationText, StringComparison.Ordinal);
 

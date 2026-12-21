@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using Beskar.Audit.Contracts.Enums;
@@ -81,7 +80,11 @@ public sealed class AuditRecord
 
          return EmptyJsonObjectUtf8;
       }
-      init => _payloadUtf8 = MaterializeBytes(value);
+      init
+      {
+         _payloadUtf8 = MaterializeBytes(value);
+         _payloadJson = null;
+      }
    }
 
    /// <summary>UTF-16 JSON payload string materialized lazily when accessed.</summary>
@@ -100,7 +103,11 @@ public sealed class AuditRecord
          Volatile.Write(ref _payloadJson, decoded);
          return decoded;
       }
-      init => _payloadJson = value;
+      init
+      {
+         _payloadJson = value;
+         _payloadUtf8 = null;
+      }
    }
 
    /// <summary>UTF-8 JSON bytes for ad-hoc extra fields.</summary>
@@ -126,7 +133,11 @@ public sealed class AuditRecord
 
          return ReadOnlyMemory<byte>.Empty;
       }
-      init => _extraUtf8 = MaterializeBytes(value);
+      init
+      {
+         _extraUtf8 = MaterializeBytes(value);
+         _extraJson = null;
+      }
    }
 
    /// <summary>Optional UTF-16 JSON string for ad-hoc extra fields materialized lazily.</summary>
@@ -152,7 +163,11 @@ public sealed class AuditRecord
          Volatile.Write(ref _extraJson, decoded);
          return decoded;
       }
-      init => _extraJson = value;
+      init
+      {
+         _extraJson = string.IsNullOrEmpty(value) ? null : value;
+         _extraUtf8 = null;
+      }
    }
 
    /// <summary>Optional distributed tracing identifier.</summary>
@@ -324,20 +339,5 @@ public sealed class AuditRecord
    }
 
    private static byte[]? MaterializeBytes(ReadOnlyMemory<byte> memory)
-   {
-      if (memory.IsEmpty)
-      {
-         return null;
-      }
-
-      if (MemoryMarshal.TryGetArray(memory, out var segment)
-         && segment.Array is not null
-         && segment.Offset == 0
-         && segment.Count == segment.Array.Length)
-      {
-         return segment.Array;
-      }
-
-      return memory.ToArray();
-   }
+      => memory.IsEmpty ? null : memory.ToArray();
 }

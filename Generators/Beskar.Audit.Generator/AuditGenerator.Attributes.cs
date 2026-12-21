@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace Beskar.Audit.Generator;
 
@@ -72,35 +73,116 @@ public sealed partial class AuditGenerator
 
    private static bool HasMemberAttribute(
       IPropertySymbol property,
-      IMethodSymbol? primaryConstructor,
+      INamedTypeSymbol targetType,
+      IMethodSymbol? targetPrimaryConstructor,
       string attributeName)
-      => FindMemberAttribute(property, primaryConstructor, attributeName) is not null;
+      => FindMemberAttribute(property, targetType, targetPrimaryConstructor, attributeName) is not null;
 
    private static AttributeData? FindMemberAttribute(
       IPropertySymbol property,
-      IMethodSymbol? primaryConstructor,
+      INamedTypeSymbol targetType,
+      IMethodSymbol? targetPrimaryConstructor,
       string attributeName)
    {
-      var found = FindAttribute(property.GetAttributes(), attributeName);
-
-      if (found is not null)
+      for (var currentProp = property; currentProp is not null; currentProp = currentProp.OverriddenProperty)
       {
-         return found;
+         var found = FindAttribute(currentProp.GetAttributes(), attributeName);
+
+         if (found is not null)
+         {
+            return found;
+         }
       }
 
-      if (primaryConstructor is not null)
+      if (targetPrimaryConstructor is not null)
       {
-         var parameters = primaryConstructor.Parameters;
+         var foundOnTargetCtor = FindConstructorParameterAttribute(targetPrimaryConstructor, property.Name, attributeName);
 
-         for (var i = 0; i < parameters.Length; i++)
+         if (foundOnTargetCtor is not null)
          {
-            if (string.Equals(parameters[i].Name, property.Name, StringComparison.OrdinalIgnoreCase))
-            {
-               return FindAttribute(parameters[i].GetAttributes(), attributeName);
-            }
+            return foundOnTargetCtor;
+         }
+      }
+
+      for (var current = targetType.BaseType;
+         current is not null && current.SpecialType != SpecialType.System_Object && !IsSystemNamespace(current.ContainingNamespace);
+         current = current.BaseType)
+      {
+         var baseCtor = FindConstructorForAttributeLookup(current);
+
+         if (baseCtor is null)
+         {
+            continue;
+         }
+
+         var foundOnBaseCtor = FindConstructorParameterAttribute(baseCtor, property.Name, attributeName);
+
+         if (foundOnBaseCtor is not null)
+         {
+            return foundOnBaseCtor;
          }
       }
 
       return null;
+   }
+
+   private static AttributeData? FindConstructorParameterAttribute(
+      IMethodSymbol constructor,
+      string propertyName,
+      string attributeName)
+   {
+      var parameters = constructor.Parameters;
+
+      for (var i = 0; i < parameters.Length; i++)
+      {
+         if (string.Equals(parameters[i].Name, propertyName, StringComparison.OrdinalIgnoreCase))
+         {
+            return FindAttribute(parameters[i].GetAttributes(), attributeName);
+         }
+      }
+
+      return null;
+   }
+
+   private static IMethodSymbol? FindConstructorForAttributeLookup(INamedTypeSymbol typeSymbol)
+   {
+      var constructors = typeSymbol.InstanceConstructors;
+
+      for (var i = 0; i < constructors.Length; i++)
+      {
+         var ctor = constructors[i];
+
+         if (ctor.IsImplicitlyDeclared)
+         {
+            continue;
+         }
+
+         var refs = ctor.DeclaringSyntaxReferences;
+
+         for (var j = 0; j < refs.Length; j++)
+         {
+            if (refs[j].GetSyntax() is TypeDeclarationSyntax)
+            {
+               return ctor;
+            }
+         }
+      }
+
+      IMethodSymbol? bestCtor = null;
+
+      for (var i = 0; i < constructors.Length; i++)
+      {
+         var ctor = constructors[i];
+
+         if (ctor.Parameters.Length > 0
+            && !ctor.IsImplicitlyDeclared
+            && !(ctor.Parameters.Length == 1 && SymbolEqualityComparer.Default.Equals(ctor.Parameters[0].Type, typeSymbol))
+            && (bestCtor is null || ctor.Parameters.Length > bestCtor.Parameters.Length))
+         {
+            bestCtor = ctor;
+         }
+      }
+
+      return bestCtor;
    }
 }

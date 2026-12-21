@@ -36,6 +36,7 @@ public sealed class MqttAuditLiveStream : IAuditLiveStream, IAsyncDisposable
    private readonly Task _publishWorker;
    private readonly Lock _flushGate = new();
    private readonly Lock _verifyKeyLock = new();
+   private readonly Lock _disposeCtsLock = new();
    private readonly CancellationTokenSource _disposeCts = new();
    private readonly CancellationTokenSource _shutdownDrainCts = new();
 
@@ -155,51 +156,60 @@ public sealed class MqttAuditLiveStream : IAuditLiveStream, IAsyncDisposable
       AuditSeverity? minSeverity = null,
       [EnumeratorCancellation] CancellationToken ct = default)
    {
-      if (Volatile.Read(ref _disposed) != 0)
-      {
-         yield break;
-      }
+      CancellationTokenSource? linkedCts = null;
 
-      using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
-      var linkedToken = linkedCts.Token;
-
-      if (scopeFilter is { IsGlobal: false } scoped)
+      using (_disposeCtsLock.EnterScope())
       {
-         await foreach (var record in SubscribeScopedAsync(scoped, minSeverity, linkedToken).ConfigureAwait(false))
+         if (Volatile.Read(ref _disposed) != 0)
          {
-            yield return record;
+            yield break;
          }
 
-         yield break;
+         linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
       }
 
-      var topicFilter = _receiverOptions.TopicConvention.BuildAllFilter();
-      var decoded = new List<AuditRecord>(4);
-
-      await foreach (var message in _client
-         .SubscribeStream(topicFilter, _receiverOptions.QualityOfService, _receiverOptions.StreamOptions, linkedToken)
-         .ConfigureAwait(false))
+      using (linkedCts)
       {
-         if (!TryDecodeValidatedMessage(message.Topic, message.Payload.Span, message.UserProperties, decoded))
+         var linkedToken = linkedCts.Token;
+
+         if (scopeFilter is { IsGlobal: false } scoped)
          {
-            if (Volatile.Read(ref _disposed) != 0)
+            await foreach (var record in SubscribeScopedAsync(scoped, minSeverity, linkedToken).ConfigureAwait(false))
             {
-               yield break;
+               yield return record;
             }
 
-            continue;
+            yield break;
          }
 
-         for (var i = 0; i < decoded.Count; i++)
-         {
-            var record = decoded[i];
+         var topicFilter = _receiverOptions.TopicConvention.BuildAllFilter();
+         var decoded = new List<AuditRecord>(4);
 
-            if (!MatchesFilters(record, scopeFilter, minSeverity))
+         await foreach (var message in _client
+            .SubscribeStream(topicFilter, _receiverOptions.QualityOfService, _receiverOptions.StreamOptions, linkedToken)
+            .ConfigureAwait(false))
+         {
+            if (!TryDecodeValidatedMessage(message.Topic, message.Payload.Span, message.UserProperties, decoded))
             {
+               if (Volatile.Read(ref _disposed) != 0)
+               {
+                  yield break;
+               }
+
                continue;
             }
 
-            yield return record;
+            for (var i = 0; i < decoded.Count; i++)
+            {
+               var record = decoded[i];
+
+               if (!MatchesFilters(record, scopeFilter, minSeverity))
+               {
+                  continue;
+               }
+
+               yield return record;
+            }
          }
       }
    }
@@ -222,6 +232,7 @@ public sealed class MqttAuditLiveStream : IAuditLiveStream, IAsyncDisposable
       }
       catch (OperationCanceledException)
       {
+         // ignored
       }
       finally
       {
@@ -235,7 +246,11 @@ public sealed class MqttAuditLiveStream : IAuditLiveStream, IAsyncDisposable
             }
          }
 
-         _disposeCts.Dispose();
+         using (_disposeCtsLock.EnterScope())
+         {
+            _disposeCts.Dispose();
+         }
+
          _shutdownDrainCts.Dispose();
       }
    }
@@ -443,21 +458,32 @@ public sealed class MqttAuditLiveStream : IAuditLiveStream, IAsyncDisposable
 
    private async Task PublishLoopAsync()
    {
-      await foreach (var record in _publishChannel.Reader.ReadAllAsync(_shutdownDrainCts.Token).ConfigureAwait(false))
+      try
       {
-         try
+         await foreach (var record in _publishChannel.Reader.ReadAllAsync(_shutdownDrainCts.Token).ConfigureAwait(false))
          {
-            await _sink.WriteAsync(record, _shutdownDrainCts.Token).ConfigureAwait(false);
+            try
+            {
+               await _sink.WriteAsync(record, _shutdownDrainCts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+               // MqttAuditSink already reports failures via OnPublishError.
+            }
+            finally
+            {
+               Interlocked.Increment(ref _processedCount);
+               SignalProgress();
+            }
          }
-         catch
-         {
-            // MqttAuditSink already reports failures via OnPublishError.
-         }
-         finally
-         {
-            Interlocked.Increment(ref _processedCount);
-            SignalProgress();
-         }
+      }
+      catch (OperationCanceledException)
+      {
+         // ignored
+      }
+      finally
+      {
+         SignalProgress();
       }
    }
 

@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Interfaces;
@@ -110,19 +111,46 @@ internal static class PostgresChainVerificationHelper
       IAuditCheckpointSigner? checkpointVerifier,
       IAuditHasher? hasher,
       CancellationToken ct = default)
-      => VerifyRangeCoreAsync(
+   {
+      ArgumentNullException.ThrowIfNull(orderedAscendingRecords);
+
+      return VerifyRangeCoreAsync(
          expectedScope: null,
-         orderedAscendingRecords,
+         WrapRecordsAsync(orderedAscendingRecords, ct),
          startSequence,
          startPreviousHash,
          expectedCheckpoint,
          checkpointVerifier,
          hasher,
          ct);
+   }
 
    public static ValueTask<AuditChainVerificationResult> VerifyRangeAsync(
       AuditScopeKey expectedScope,
       IAsyncEnumerable<AuditRecord> orderedAscendingRecords,
+      AuditSequenceNumber startSequence,
+      AuditHash startPreviousHash,
+      AuditCheckpoint? expectedCheckpoint,
+      IAuditCheckpointSigner? checkpointVerifier,
+      IAuditHasher? hasher,
+      CancellationToken ct = default)
+   {
+      ArgumentNullException.ThrowIfNull(orderedAscendingRecords);
+
+      return VerifyRangeCoreAsync(
+         expectedScope,
+         WrapRecordsAsync(orderedAscendingRecords, ct),
+         startSequence,
+         startPreviousHash,
+         expectedCheckpoint,
+         checkpointVerifier,
+         hasher,
+         ct);
+   }
+
+   public static ValueTask<AuditChainVerificationResult> VerifyCheckedRangeAsync(
+      AuditScopeKey expectedScope,
+      IAsyncEnumerable<PostgresVerifiedRecord> orderedAscendingRecords,
       AuditSequenceNumber startSequence,
       AuditHash startPreviousHash,
       AuditCheckpoint? expectedCheckpoint,
@@ -141,7 +169,7 @@ internal static class PostgresChainVerificationHelper
 
    private static async ValueTask<AuditChainVerificationResult> VerifyRangeCoreAsync(
       AuditScopeKey? expectedScope,
-      IAsyncEnumerable<AuditRecord> orderedAscendingRecords,
+      IAsyncEnumerable<PostgresVerifiedRecord> orderedAscendingRecords,
       AuditSequenceNumber startSequence,
       AuditHash startPreviousHash,
       AuditCheckpoint? expectedCheckpoint,
@@ -210,8 +238,21 @@ internal static class PostgresChainVerificationHelper
       var expectedSequence = startSequence;
       var verifiedCount = 0;
 
-      await foreach (var record in orderedAscendingRecords.WithCancellation(ct).ConfigureAwait(false))
+      await foreach (var item in orderedAscendingRecords.WithCancellation(ct).ConfigureAwait(false))
       {
+         var record = item.Record;
+
+         if (item.HasInvalidSeverity)
+         {
+            return AuditChainVerificationResult.Failed(
+               verifiedCount,
+               lastSequence,
+               lastHash,
+               record.Id,
+               AuditChainFailureReason.HashMismatch,
+               string.Create(CultureInfo.InvariantCulture, $"Tampering detected at sequence {record.ScopeSequence.Value}: undefined severity value."));
+         }
+
          if (requiredScope.HasValue)
          {
             if (!record.ScopeKey.Equals(requiredScope.Value))
@@ -313,6 +354,16 @@ internal static class PostgresChainVerificationHelper
       }
 
       return AuditChainVerificationResult.Valid(verifiedCount, lastSequence, lastHash);
+   }
+
+   private static async IAsyncEnumerable<PostgresVerifiedRecord> WrapRecordsAsync(
+      IAsyncEnumerable<AuditRecord> records,
+      [EnumeratorCancellation] CancellationToken ct = default)
+   {
+      await foreach (var record in records.WithCancellation(ct).ConfigureAwait(false))
+      {
+         yield return new PostgresVerifiedRecord(record, !record.Severity.IsFastDefined());
+      }
    }
 
    private static void WriteSignedCheckpointPayload(

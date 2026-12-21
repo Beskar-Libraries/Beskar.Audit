@@ -160,12 +160,14 @@ public sealed partial class AuditGenerator
          hasBlockingError = true;
       }
 
-      ValidateRoleUniqueness(builder, typeSymbol, AuditScopeAttributeName, "AuditScope");
-      ValidateRoleUniqueness(builder, typeSymbol, AuditActorAttributeName, "AuditActor");
-      ValidateRoleUniqueness(builder, typeSymbol, AuditTargetAttributeName, "AuditTarget");
-      ValidateRoleUniqueness(builder, typeSymbol, AuditSubjectAttributeName, "AuditSubject");
-      ValidateConflictingProtections(builder, typeSymbol, depth: 0, new HashSet<ISymbol?>(SymbolEqualityComparer.Default));
-      ValidateSensitiveProperties(builder, typeSymbol, depth: 0);
+      var compilation = context.SemanticModel.Compilation;
+
+      ValidateRoleUniqueness(builder, typeSymbol, compilation, AuditScopeAttributeName, "AuditScope");
+      ValidateRoleUniqueness(builder, typeSymbol, compilation, AuditActorAttributeName, "AuditActor");
+      ValidateRoleUniqueness(builder, typeSymbol, compilation, AuditTargetAttributeName, "AuditTarget");
+      ValidateRoleUniqueness(builder, typeSymbol, compilation, AuditSubjectAttributeName, "AuditSubject");
+      ValidateConflictingProtections(builder, typeSymbol, compilation, typeSymbol, depth: 0, new HashSet<ISymbol?>(SymbolEqualityComparer.Default));
+      ValidateSensitiveProperties(builder, typeSymbol, compilation, typeSymbol, depth: 0, new HashSet<ISymbol?>(SymbolEqualityComparer.Default));
 
       if (hasBlockingError)
       {
@@ -221,13 +223,13 @@ public sealed partial class AuditGenerator
       }
 
       var typeTemplates = ExtractTypeTemplates(typeSymbol, ct);
-      var properties = ExtractProperties(typeSymbol, depth: 0, out var hasPositionalCtor, out var ctorParamNames);
-      var hasUnsatisfiedRequiredMembers = hasPositionalCtor && HasUnsatisfiedRequiredMembers(typeSymbol);
-      var ctorParams = ExtractConstructorParameters(typeSymbol, properties);
-      var isPublic = IsTypeEffectivelyPublic(typeSymbol) && AllParameterTypesPublic(ctorParams);
+      var properties = ExtractProperties(typeSymbol, compilation, typeSymbol, depth: 0, out var hasPositionalCtor, out var ctorParamNames, out _);
+      var hasUnsatisfiedRequiredMembers = hasPositionalCtor && HasUnsatisfiedRequiredMembers(typeSymbol, compilation);
+      var ctorParams = ExtractConstructorParameters(typeSymbol, compilation, properties, out var hasPublicCtor);
+      var isPublic = hasPublicCtor && IsTypeEffectivelyPublic(typeSymbol) && AllParameterTypesPublic(ctorParams);
 
       var spec = new AuditEventSpec(
-         BuildTypeHeader(typeSymbol),
+         BuildTypeHeader(typeSymbol, compilation),
          typeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
          code,
          version,
@@ -293,8 +295,10 @@ public sealed partial class AuditGenerator
          hasBlockingError = true;
       }
 
-      ValidateConflictingProtections(builder, typeSymbol, depth: 0, new HashSet<ISymbol?>(SymbolEqualityComparer.Default));
-      ValidateSensitiveProperties(builder, typeSymbol, depth: 0);
+      var compilation = context.SemanticModel.Compilation;
+
+      ValidateConflictingProtections(builder, typeSymbol, compilation, typeSymbol, depth: 0, new HashSet<ISymbol?>(SymbolEqualityComparer.Default));
+      ValidateSensitiveProperties(builder, typeSymbol, compilation, typeSymbol, depth: 0, new HashSet<ISymbol?>(SymbolEqualityComparer.Default));
 
       if (hasBlockingError)
       {
@@ -341,10 +345,10 @@ public sealed partial class AuditGenerator
          category = dot > 0 ? code.Substring(0, dot) : code;
       }
 
-      var properties = ExtractProperties(typeSymbol, depth: 0, out _, out _);
+      var properties = ExtractProperties(typeSymbol, compilation, typeSymbol, depth: 0, out _, out _, out _);
 
       var spec = new AuditDiffSpec(
-         BuildTypeHeader(typeSymbol),
+         BuildTypeHeader(typeSymbol, compilation),
          code,
          version,
          category!,
@@ -398,30 +402,18 @@ public sealed partial class AuditGenerator
 
    private static SequenceArray<AuditPropertySpec> ExtractProperties(
       INamedTypeSymbol typeSymbol,
+      Compilation compilation,
+      INamedTypeSymbol rootTypeSymbol,
       int depth,
       out bool hasPositionalConstructor,
-      out SequenceArray<string> constructorParameterNames)
+      out SequenceArray<string> constructorParameterNames,
+      out IMethodSymbol? selectedPrimaryConstructor)
    {
-      var primaryCtor = FindPrimaryConstructor(typeSymbol);
-      hasPositionalConstructor = primaryCtor is { Parameters.Length: > 0 };
-
-      if (primaryCtor is { Parameters.Length: > 0 })
-      {
-         var paramNames = new string[primaryCtor.Parameters.Length];
-
-         for (var i = 0; i < paramNames.Length; i++)
-         {
-            paramNames[i] = primaryCtor.Parameters[i].Name;
-         }
-
-         constructorParameterNames = new SequenceArray<string>(paramNames);
-      }
-      else
-      {
-         constructorParameterNames = [];
-      }
+      var primaryCtor = FindPrimaryConstructor(typeSymbol, compilation, rootTypeSymbol);
+      selectedPrimaryConstructor = primaryCtor;
 
       var properties = new List<AuditPropertySpec>();
+      var propertyTypes = new List<ITypeSymbol>();
       var seenNames = new HashSet<string>(StringComparer.Ordinal);
 
       for (var current = typeSymbol;
@@ -429,7 +421,6 @@ public sealed partial class AuditGenerator
          current = current.BaseType)
       {
          var members = current.GetMembers();
-         var currentCtor = SymbolEqualityComparer.Default.Equals(current, typeSymbol) ? primaryCtor : FindPrimaryConstructor(current);
 
          for (var i = 0; i < members.Length; i++)
          {
@@ -447,8 +438,7 @@ public sealed partial class AuditGenerator
                continue;
             }
 
-            if (depth > 0
-               && prop.GetMethod.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Internal))
+            if (!compilation.IsSymbolAccessibleWithin(prop.GetMethod, rootTypeSymbol))
             {
                continue;
             }
@@ -458,8 +448,8 @@ public sealed partial class AuditGenerator
                continue;
             }
 
-            var isIgnored = HasMemberAttribute(prop, currentCtor, AuditIgnoreAttributeName);
-            var scopeAttr = FindMemberAttribute(prop, currentCtor, AuditScopeAttributeName);
+            var isIgnored = HasMemberAttribute(prop, typeSymbol, primaryCtor, AuditIgnoreAttributeName);
+            var scopeAttr = FindMemberAttribute(prop, typeSymbol, primaryCtor, AuditScopeAttributeName);
             var isScope = scopeAttr is not null;
             var explicitScopeType = isScope
                && scopeAttr!.ConstructorArguments.Length > 0
@@ -467,11 +457,11 @@ public sealed partial class AuditGenerator
                ? scopeTypeValue
                : null;
 
-            var isActor = HasMemberAttribute(prop, currentCtor, AuditActorAttributeName);
-            var isTarget = HasMemberAttribute(prop, currentCtor, AuditTargetAttributeName);
-            var isSubject = HasMemberAttribute(prop, currentCtor, AuditSubjectAttributeName);
+            var isActor = HasMemberAttribute(prop, typeSymbol, primaryCtor, AuditActorAttributeName);
+            var isTarget = HasMemberAttribute(prop, typeSymbol, primaryCtor, AuditTargetAttributeName);
+            var isSubject = HasMemberAttribute(prop, typeSymbol, primaryCtor, AuditSubjectAttributeName);
 
-            var entityAttr = FindMemberAttribute(prop, currentCtor, AuditEntityAttributeName);
+            var entityAttr = FindMemberAttribute(prop, typeSymbol, primaryCtor, AuditEntityAttributeName);
             var entityType = entityAttr is not null
                && entityAttr.ConstructorArguments.Length > 0
                && entityAttr.ConstructorArguments[0].Value is string rawEntityType
@@ -479,7 +469,7 @@ public sealed partial class AuditGenerator
                ? rawEntityType
                : null;
 
-            var redactAttr = FindMemberAttribute(prop, currentCtor, AuditRedactAttributeName);
+            var redactAttr = FindMemberAttribute(prop, typeSymbol, primaryCtor, AuditRedactAttributeName);
             var isRedacted = redactAttr is not null;
             byte redactMode = 0;
             var redactMask = "***";
@@ -509,12 +499,13 @@ public sealed partial class AuditGenerator
                }
             }
 
-            var isHashed = HasMemberAttribute(prop, currentCtor, AuditHashAttributeName);
-            var isPersonalData = HasMemberAttribute(prop, currentCtor, AuditPersonalDataAttributeName);
+            var isHashed = HasMemberAttribute(prop, typeSymbol, primaryCtor, AuditHashAttributeName);
+            var isPersonalData = HasMemberAttribute(prop, typeSymbol, primaryCtor, AuditPersonalDataAttributeName);
             var hasSetter = prop.SetMethod is not null
-               && prop.SetMethod.DeclaredAccessibility is Accessibility.Public or Accessibility.Internal;
+               && prop.SetMethod.DeclaredAccessibility is Accessibility.Public or Accessibility.Internal or Accessibility.ProtectedOrInternal
+               && compilation.IsSymbolAccessibleWithin(prop.SetMethod, rootTypeSymbol);
 
-            var propNameAttr = FindMemberAttribute(prop, currentCtor, AuditPropertyNameAttributeName);
+            var propNameAttr = FindMemberAttribute(prop, typeSymbol, primaryCtor, AuditPropertyNameAttributeName);
             var explicitJsonName = propNameAttr is not null
                && propNameAttr.ConstructorArguments.Length > 0
                && propNameAttr.ConstructorArguments[0].Value is string customName
@@ -523,7 +514,7 @@ public sealed partial class AuditGenerator
                : null;
 
             var jsonName = explicitJsonName ?? AuditCodeFormattingHelper.ToCamelCase(prop.Name);
-            var typeKind = ClassifyType(prop.Type, depth);
+            var typeKind = ClassifyType(prop.Type, compilation, rootTypeSymbol, depth);
 
             properties.Add(new AuditPropertySpec(
                prop.Name,
@@ -543,13 +534,69 @@ public sealed partial class AuditGenerator
                isHashed,
                isPersonalData,
                hasSetter));
+
+            propertyTypes.Add(prop.Type);
          }
+      }
+
+      hasPositionalConstructor = primaryCtor is { Parameters.Length: > 0 };
+
+      if (primaryCtor is { Parameters.Length: > 0 })
+      {
+         var paramNames = new string[primaryCtor.Parameters.Length];
+
+         for (var i = 0; i < paramNames.Length; i++)
+         {
+            var param = primaryCtor.Parameters[i];
+            var matchedName = string.Empty;
+
+            for (var j = 0; j < properties.Count; j++)
+            {
+               if (string.Equals(properties[j].Name, param.Name, StringComparison.OrdinalIgnoreCase)
+                  && IsPropertyAssignableToParameter(compilation, propertyTypes[j], param.Type))
+               {
+                  matchedName = properties[j].Name;
+                  break;
+               }
+            }
+
+            paramNames[i] = matchedName;
+         }
+
+         constructorParameterNames = new SequenceArray<string>(paramNames);
+      }
+      else
+      {
+         constructorParameterNames = [];
       }
 
       return new SequenceArray<AuditPropertySpec>(properties.ToArray());
    }
 
-   private static AuditTypeKindSpec ClassifyType(ITypeSymbol type, int depth)
+   private static bool IsPropertyAssignableToParameter(
+      Compilation compilation,
+      ITypeSymbol propertyType,
+      ITypeSymbol parameterType)
+   {
+      if (SymbolEqualityComparer.Default.Equals(propertyType, parameterType))
+      {
+         return true;
+      }
+
+      if (compilation is CSharpCompilation csCompilation)
+      {
+         var conversion = csCompilation.ClassifyConversion(propertyType, parameterType);
+         return conversion.IsImplicit;
+      }
+
+      return false;
+   }
+
+   private static AuditTypeKindSpec ClassifyType(
+      ITypeSymbol type,
+      Compilation compilation,
+      INamedTypeSymbol rootTypeSymbol,
+      int depth)
    {
       var isNullableValue = type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T };
       var underlying = isNullableValue ? ((INamedTypeSymbol)type).TypeArguments[0] : type;
@@ -613,7 +660,7 @@ public sealed partial class AuditGenerator
 
       if (underlying is IArrayTypeSymbol { Rank: 1 } arraySymbol && depth < 3)
       {
-         var elementKind = ClassifyType(arraySymbol.ElementType, depth + 1);
+         var elementKind = ClassifyType(arraySymbol.ElementType, compilation, rootTypeSymbol, depth + 1);
 
          return new AuditTypeKindSpec(
             AuditPropertyTypeKind.Array,
@@ -625,7 +672,8 @@ public sealed partial class AuditGenerator
             arraySymbol.ElementType.ToDisplayString(NullableFullyQualifiedFormat),
             NestedProperties: [],
             NestedHasPositionalConstructor: false,
-            NestedConstructorParameterNames: []);
+            NestedConstructorParameterNames: [],
+            NestedCanConstruct: true);
       }
 
       if (underlying is INamedTypeSymbol genericSymbol && genericSymbol.IsGenericType && depth < 3)
@@ -641,7 +689,7 @@ public sealed partial class AuditGenerator
             or "System.Collections.Generic.HashSet<T>")
          {
             var elementType = genericSymbol.TypeArguments[0];
-            var elementKind = ClassifyType(elementType, depth + 1);
+            var elementKind = ClassifyType(elementType, compilation, rootTypeSymbol, depth + 1);
             var collectionKind = originalName == "System.Collections.Generic.HashSet<T>"
                ? AuditPropertyTypeKind.HashSet
                : AuditPropertyTypeKind.List;
@@ -656,7 +704,8 @@ public sealed partial class AuditGenerator
                elementType.ToDisplayString(NullableFullyQualifiedFormat),
                NestedProperties: [],
                NestedHasPositionalConstructor: false,
-               NestedConstructorParameterNames: []);
+               NestedConstructorParameterNames: [],
+               NestedCanConstruct: true);
          }
 
          if ((originalName is "System.Collections.Generic.Dictionary<TKey, TValue>"
@@ -665,7 +714,7 @@ public sealed partial class AuditGenerator
             && genericSymbol.TypeArguments[0].SpecialType == SpecialType.System_String)
          {
             var valueType = genericSymbol.TypeArguments[1];
-            var valueKind = ClassifyType(valueType, depth + 1);
+            var valueKind = ClassifyType(valueType, compilation, rootTypeSymbol, depth + 1);
 
             return new AuditTypeKindSpec(
                AuditPropertyTypeKind.StringDictionary,
@@ -677,7 +726,8 @@ public sealed partial class AuditGenerator
                valueType.ToDisplayString(NullableFullyQualifiedFormat),
                NestedProperties: [],
                NestedHasPositionalConstructor: false,
-               NestedConstructorParameterNames: []);
+               NestedConstructorParameterNames: [],
+               NestedCanConstruct: true);
          }
       }
 
@@ -698,10 +748,19 @@ public sealed partial class AuditGenerator
          && nestedSymbol.TypeKind is TypeKind.Class or TypeKind.Struct
          && !IsSystemNamespace(nestedSymbol.ContainingNamespace))
       {
-         var nestedProps = ExtractProperties(nestedSymbol, depth + 1, out var hasPos, out var ctorNames);
+         var nestedProps = ExtractProperties(
+            nestedSymbol,
+            compilation,
+            rootTypeSymbol,
+            depth + 1,
+            out var hasPos,
+            out var ctorNames,
+            out var nestedCtor);
 
          if (nestedProps.Length > 0)
          {
+            var canConstruct = CanConstructNestedType(nestedSymbol, compilation, rootTypeSymbol, nestedProps, nestedCtor);
+
             return new AuditTypeKindSpec(
                AuditPropertyTypeKind.NestedObject,
                isNullableValue,
@@ -712,7 +771,8 @@ public sealed partial class AuditGenerator
                ElementTypeFqn: null,
                nestedProps,
                hasPos,
-               ctorNames);
+               ctorNames,
+               canConstruct);
          }
       }
 
@@ -724,13 +784,113 @@ public sealed partial class AuditGenerator
          isFormattable);
    }
 
-   private static SequenceArray<AuditConstructorParameterSpec> ExtractConstructorParameters(
+   private static bool CanConstructNestedType(
+      INamedTypeSymbol nestedSymbol,
+      Compilation compilation,
+      INamedTypeSymbol rootTypeSymbol,
+      SequenceArray<AuditPropertySpec> nestedProps,
+      IMethodSymbol? nestedCtor)
+   {
+      if (nestedSymbol.IsAbstract || nestedSymbol.IsStatic)
+      {
+         return false;
+      }
+
+      if (nestedCtor is { Parameters.Length: > 0 })
+      {
+         if (!compilation.IsSymbolAccessibleWithin(nestedCtor, rootTypeSymbol))
+         {
+            return false;
+         }
+
+         if (HasSetsRequiredMembersAttribute(nestedCtor))
+         {
+            return true;
+         }
+
+         return !HasUnsatisfiedRequiredMembersForInitializer(nestedSymbol, nestedProps);
+      }
+
+      var hasAccessibleParameterlessCtor = false;
+      var constructors = nestedSymbol.InstanceConstructors;
+
+      for (var i = 0; i < constructors.Length; i++)
+      {
+         var ctor = constructors[i];
+
+         if (ctor.Parameters.Length == 0 && compilation.IsSymbolAccessibleWithin(ctor, rootTypeSymbol))
+         {
+            hasAccessibleParameterlessCtor = true;
+            break;
+         }
+      }
+
+      if (!hasAccessibleParameterlessCtor)
+      {
+         return false;
+      }
+
+      return !HasUnsatisfiedRequiredMembersForInitializer(nestedSymbol, nestedProps);
+   }
+
+   private static bool HasUnsatisfiedRequiredMembersForInitializer(
       INamedTypeSymbol typeSymbol,
       SequenceArray<AuditPropertySpec> properties)
    {
-      var primaryCtor = FindPrimaryConstructor(typeSymbol);
+      var props = properties.Array;
+
+      for (var current = typeSymbol;
+         current is not null && current.SpecialType != SpecialType.System_Object;
+         current = current.BaseType)
+      {
+         var members = current.GetMembers();
+
+         for (var i = 0; i < members.Length; i++)
+         {
+            if (members[i] is IFieldSymbol { IsStatic: false, IsRequired: true })
+            {
+               return true;
+            }
+
+            if (members[i] is IPropertySymbol { IsStatic: false, IsRequired: true } reqProp)
+            {
+               var foundSettable = false;
+
+               for (var j = 0; j < props.Length; j++)
+               {
+                  if (props[j].HasSetter && string.Equals(props[j].Name, reqProp.Name, StringComparison.Ordinal))
+                  {
+                     foundSettable = true;
+                     break;
+                  }
+               }
+
+               if (!foundSettable)
+               {
+                  return true;
+               }
+            }
+         }
+      }
+
+      return false;
+   }
+
+   private static SequenceArray<AuditConstructorParameterSpec> ExtractConstructorParameters(
+      INamedTypeSymbol typeSymbol,
+      Compilation compilation,
+      SequenceArray<AuditPropertySpec> properties,
+      out bool hasAccessiblePublicConstructor)
+   {
+      hasAccessiblePublicConstructor = false;
+      var primaryCtor = FindPrimaryConstructor(typeSymbol, compilation, typeSymbol);
 
       if (primaryCtor is null || primaryCtor.Parameters.Length == 0)
+      {
+         return [];
+      }
+
+      if (primaryCtor.DeclaredAccessibility != Accessibility.Public)
       {
          return [];
       }
@@ -738,10 +898,22 @@ public sealed partial class AuditGenerator
       var props = properties.Array;
       var parameters = primaryCtor.Parameters;
       var specs = new AuditConstructorParameterSpec[parameters.Length];
+      var sawOptional = false;
 
       for (var i = 0; i < parameters.Length; i++)
       {
          var parameter = parameters[i];
+
+         if (parameter.RefKind != RefKind.None || (sawOptional && parameter.IsParams))
+         {
+            return [];
+         }
+
+         if (parameter.HasExplicitDefaultValue)
+         {
+            sawOptional = true;
+         }
+
          var isScopeParam = false;
 
          for (var j = 0; j < props.Length; j++)
@@ -756,7 +928,7 @@ public sealed partial class AuditGenerator
          specs[i] = new AuditConstructorParameterSpec(
             parameter.Name,
             parameter.Type.ToDisplayString(NullableFullyQualifiedFormat),
-            parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
+            BuildCanonicalClrSignature(parameter.Type),
             GetFriendlyTypeShortName(parameter.Type),
             parameter.HasExplicitDefaultValue,
             parameter.HasExplicitDefaultValue ? FormatDefaultLiteral(parameter) : null,
@@ -764,17 +936,59 @@ public sealed partial class AuditGenerator
             IsTypeEffectivelyPublic(parameter.Type));
       }
 
+      hasAccessiblePublicConstructor = true;
       return new SequenceArray<AuditConstructorParameterSpec>(specs);
+   }
+
+   private static string BuildCanonicalClrSignature(ITypeSymbol type)
+   {
+      if (type.TypeKind == TypeKind.Dynamic)
+      {
+         return "object";
+      }
+
+      if (type is IArrayTypeSymbol array)
+      {
+         return BuildCanonicalClrSignature(array.ElementType) + (array.Rank == 1 ? "[]" : $"[{new string(',', array.Rank - 1)}]");
+      }
+
+      if (type is INamedTypeSymbol named)
+      {
+         if (named.IsTupleType && named.TupleUnderlyingType is not null)
+         {
+            return BuildCanonicalClrSignature(named.TupleUnderlyingType);
+         }
+
+         if (named.IsGenericType)
+         {
+            var args = named.TypeArguments;
+            var argStrings = new string[args.Length];
+
+            for (var i = 0; i < args.Length; i++)
+            {
+               argStrings[i] = BuildCanonicalClrSignature(args[i]);
+            }
+
+            var original = named.OriginalDefinition.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+            var genericIdx = original.IndexOf('<');
+            var baseName = genericIdx >= 0 ? original.Substring(0, genericIdx) : original;
+
+            return $"{baseName}<{string.Join(", ", argStrings)}>";
+         }
+      }
+
+      return type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
    }
 
    private static void ValidateRoleUniqueness<TSpec>(
       DiagnosticBuilder<TSpec> builder,
       INamedTypeSymbol typeSymbol,
+      Compilation compilation,
       string attributeName,
       string shortName)
       where TSpec : new()
    {
-      var primaryCtor = FindPrimaryConstructor(typeSymbol);
+      var primaryCtor = FindPrimaryConstructor(typeSymbol, compilation, typeSymbol);
       var seenNames = new HashSet<string>(StringComparer.Ordinal);
       var count = 0;
       Location? secondLocation = null;
@@ -784,7 +998,6 @@ public sealed partial class AuditGenerator
          current = current.BaseType)
       {
          var members = current.GetMembers();
-         var currentCtor = SymbolEqualityComparer.Default.Equals(current, typeSymbol) ? primaryCtor : FindPrimaryConstructor(current);
 
          for (var i = 0; i < members.Length; i++)
          {
@@ -793,7 +1006,8 @@ public sealed partial class AuditGenerator
                || prop.IsIndexer
                || prop.GetMethod is null
                || prop.Name == "EqualityContract"
-               || prop.ExplicitInterfaceImplementations.Length > 0)
+               || prop.ExplicitInterfaceImplementations.Length > 0
+               || !compilation.IsSymbolAccessibleWithin(prop.GetMethod, typeSymbol))
             {
                continue;
             }
@@ -803,7 +1017,7 @@ public sealed partial class AuditGenerator
                continue;
             }
 
-            if (HasMemberAttribute(prop, currentCtor, attributeName))
+            if (HasMemberAttribute(prop, typeSymbol, primaryCtor, attributeName))
             {
                count++;
 
@@ -825,6 +1039,8 @@ public sealed partial class AuditGenerator
    private static void ValidateConflictingProtections<TSpec>(
       DiagnosticBuilder<TSpec> builder,
       INamedTypeSymbol typeSymbol,
+      Compilation compilation,
+      INamedTypeSymbol rootTypeSymbol,
       int depth,
       HashSet<ISymbol?> visited)
       where TSpec : new()
@@ -834,7 +1050,7 @@ public sealed partial class AuditGenerator
          return;
       }
 
-      var primaryCtor = FindPrimaryConstructor(typeSymbol);
+      var primaryCtor = FindPrimaryConstructor(typeSymbol, compilation, rootTypeSymbol);
       var fallback = typeSymbol.Locations.Length > 0 ? typeSymbol.Locations[0] : Location.None;
       var seenNames = new HashSet<string>(StringComparer.Ordinal);
 
@@ -843,7 +1059,6 @@ public sealed partial class AuditGenerator
          current = current.BaseType)
       {
          var members = current.GetMembers();
-         var currentCtor = SymbolEqualityComparer.Default.Equals(current, typeSymbol) ? primaryCtor : FindPrimaryConstructor(current);
 
          for (var i = 0; i < members.Length; i++)
          {
@@ -852,13 +1067,8 @@ public sealed partial class AuditGenerator
                || prop.IsIndexer
                || prop.GetMethod is null
                || prop.Name == "EqualityContract"
-               || prop.ExplicitInterfaceImplementations.Length > 0)
-            {
-               continue;
-            }
-
-            if (depth > 0
-               && prop.GetMethod.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Internal))
+               || prop.ExplicitInterfaceImplementations.Length > 0
+               || !compilation.IsSymbolAccessibleWithin(prop.GetMethod, rootTypeSymbol))
             {
                continue;
             }
@@ -870,9 +1080,9 @@ public sealed partial class AuditGenerator
 
             var count = 0;
 
-            if (HasMemberAttribute(prop, currentCtor, AuditRedactAttributeName)) count++;
-            if (HasMemberAttribute(prop, currentCtor, AuditHashAttributeName)) count++;
-            if (HasMemberAttribute(prop, currentCtor, AuditPersonalDataAttributeName)) count++;
+            if (HasMemberAttribute(prop, typeSymbol, primaryCtor, AuditRedactAttributeName)) count++;
+            if (HasMemberAttribute(prop, typeSymbol, primaryCtor, AuditHashAttributeName)) count++;
+            if (HasMemberAttribute(prop, typeSymbol, primaryCtor, AuditPersonalDataAttributeName)) count++;
 
             if (count > 1)
             {
@@ -880,7 +1090,7 @@ public sealed partial class AuditGenerator
                builder.Add(ConflictingProtectionAttributesId, location, prop.Name, typeSymbol.Name);
             }
 
-            if (HasMemberAttribute(prop, currentCtor, AuditIgnoreAttributeName))
+            if (HasMemberAttribute(prop, typeSymbol, primaryCtor, AuditIgnoreAttributeName))
             {
                continue;
             }
@@ -889,7 +1099,7 @@ public sealed partial class AuditGenerator
 
             if (nested is not null)
             {
-               ValidateConflictingProtections(builder, nested, depth + 1, visited);
+               ValidateConflictingProtections(builder, nested, compilation, rootTypeSymbol, depth + 1, visited);
             }
          }
       }
@@ -898,15 +1108,18 @@ public sealed partial class AuditGenerator
    private static void ValidateSensitiveProperties<TSpec>(
       DiagnosticBuilder<TSpec> builder,
       INamedTypeSymbol typeSymbol,
-      int depth)
+      Compilation compilation,
+      INamedTypeSymbol rootTypeSymbol,
+      int depth,
+      HashSet<ISymbol?> visited)
       where TSpec : new()
    {
-      if (depth > 2)
+      if (depth > 2 || !visited.Add(typeSymbol))
       {
          return;
       }
 
-      var primaryCtor = FindPrimaryConstructor(typeSymbol);
+      var primaryCtor = FindPrimaryConstructor(typeSymbol, compilation, rootTypeSymbol);
       var fallback = typeSymbol.Locations.Length > 0 ? typeSymbol.Locations[0] : Location.None;
       var seenNames = new HashSet<string>(StringComparer.Ordinal);
 
@@ -915,7 +1128,6 @@ public sealed partial class AuditGenerator
          current = current.BaseType)
       {
          var members = current.GetMembers();
-         var currentCtor = SymbolEqualityComparer.Default.Equals(current, typeSymbol) ? primaryCtor : FindPrimaryConstructor(current);
 
          for (var i = 0; i < members.Length; i++)
          {
@@ -924,13 +1136,8 @@ public sealed partial class AuditGenerator
                || prop.IsIndexer
                || prop.GetMethod is null
                || prop.Name == "EqualityContract"
-               || prop.ExplicitInterfaceImplementations.Length > 0)
-            {
-               continue;
-            }
-
-            if (depth > 0
-               && prop.GetMethod.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Internal))
+               || prop.ExplicitInterfaceImplementations.Length > 0
+               || !compilation.IsSymbolAccessibleWithin(prop.GetMethod, rootTypeSymbol))
             {
                continue;
             }
@@ -941,11 +1148,11 @@ public sealed partial class AuditGenerator
             }
 
             var isProtected =
-               HasMemberAttribute(prop, currentCtor, AuditRedactAttributeName)
-               || HasMemberAttribute(prop, currentCtor, AuditHashAttributeName)
-               || HasMemberAttribute(prop, currentCtor, AuditPersonalDataAttributeName)
-               || HasMemberAttribute(prop, currentCtor, AuditIgnoreAttributeName)
-               || HasMemberAttribute(prop, currentCtor, AuditAllowPlaintextAttributeName);
+               HasMemberAttribute(prop, typeSymbol, primaryCtor, AuditRedactAttributeName)
+               || HasMemberAttribute(prop, typeSymbol, primaryCtor, AuditHashAttributeName)
+               || HasMemberAttribute(prop, typeSymbol, primaryCtor, AuditPersonalDataAttributeName)
+               || HasMemberAttribute(prop, typeSymbol, primaryCtor, AuditIgnoreAttributeName)
+               || HasMemberAttribute(prop, typeSymbol, primaryCtor, AuditAllowPlaintextAttributeName);
 
             if (isProtected)
             {
@@ -966,11 +1173,14 @@ public sealed partial class AuditGenerator
                   builder.Add(UnprotectedSensitivePropertyId, location, prop.Name, typeSymbol.Name, token);
                }
             }
-            else if (propType is INamedTypeSymbol nested
-               && nested.TypeKind is TypeKind.Class or TypeKind.Struct
-               && !IsSystemNamespace(nested.ContainingNamespace))
+            else
             {
-               ValidateSensitiveProperties(builder, nested, depth + 1);
+               var nested = TryGetNestedDtoType(prop.Type);
+
+               if (nested is not null)
+               {
+                  ValidateSensitiveProperties(builder, nested, compilation, rootTypeSymbol, depth + 1, visited);
+               }
             }
          }
       }
@@ -1071,9 +1281,9 @@ public sealed partial class AuditGenerator
       return null;
    }
 
-   private static bool HasUnsatisfiedRequiredMembers(INamedTypeSymbol typeSymbol)
+   private static bool HasUnsatisfiedRequiredMembers(INamedTypeSymbol typeSymbol, Compilation compilation)
    {
-      var primaryCtor = FindPrimaryConstructor(typeSymbol);
+      var primaryCtor = FindPrimaryConstructor(typeSymbol, compilation, typeSymbol);
 
       if (primaryCtor is null || HasSetsRequiredMembersAttribute(primaryCtor))
       {
@@ -1152,7 +1362,10 @@ public sealed partial class AuditGenerator
       return null;
    }
 
-   private static IMethodSymbol? FindPrimaryConstructor(INamedTypeSymbol typeSymbol)
+   private static IMethodSymbol? FindPrimaryConstructor(
+      INamedTypeSymbol typeSymbol,
+      Compilation compilation,
+      INamedTypeSymbol rootTypeSymbol)
    {
       var constructors = typeSymbol.InstanceConstructors;
 
@@ -1160,7 +1373,9 @@ public sealed partial class AuditGenerator
       {
          var ctor = constructors[i];
 
-         if (ctor.IsImplicitlyDeclared)
+         if (ctor.IsImplicitlyDeclared
+            || !compilation.IsSymbolAccessibleWithin(ctor, rootTypeSymbol)
+            || HasRefOrOutParameter(ctor))
          {
             continue;
          }
@@ -1183,7 +1398,7 @@ public sealed partial class AuditGenerator
          var ctor = constructors[i];
 
          if (ctor.Parameters.Length == 0
-            && ctor.DeclaredAccessibility is Accessibility.Public or Accessibility.Internal
+            && compilation.IsSymbolAccessibleWithin(ctor, rootTypeSymbol)
             && !(typeSymbol.IsValueType && ctor.IsImplicitlyDeclared))
          {
             hasAccessibleParameterlessCtor = true;
@@ -1204,7 +1419,8 @@ public sealed partial class AuditGenerator
 
          if (ctor.Parameters.Length > 0
             && !ctor.IsImplicitlyDeclared
-            && ctor.DeclaredAccessibility is Accessibility.Public or Accessibility.Internal
+            && compilation.IsSymbolAccessibleWithin(ctor, rootTypeSymbol)
+            && !HasRefOrOutParameter(ctor)
             && !(ctor.Parameters.Length == 1 && SymbolEqualityComparer.Default.Equals(ctor.Parameters[0].Type, typeSymbol))
             && (bestCtor is null || ctor.Parameters.Length > bestCtor.Parameters.Length))
          {
@@ -1213,6 +1429,21 @@ public sealed partial class AuditGenerator
       }
 
       return bestCtor;
+   }
+
+   private static bool HasRefOrOutParameter(IMethodSymbol ctor)
+   {
+      var parameters = ctor.Parameters;
+
+      for (var i = 0; i < parameters.Length; i++)
+      {
+         if (parameters[i].RefKind is RefKind.Ref or RefKind.Out)
+         {
+            return true;
+         }
+      }
+
+      return false;
    }
 
    private static bool ValidateSupportedTypeShape<TSpec>(
@@ -1309,7 +1540,7 @@ public sealed partial class AuditGenerator
       return false;
    }
 
-   private static AuditTypeHeaderSpec BuildTypeHeader(INamedTypeSymbol typeSymbol)
+   private static AuditTypeHeaderSpec BuildTypeHeader(INamedTypeSymbol typeSymbol, Compilation compilation)
    {
       var ns = typeSymbol.ContainingNamespace.IsGlobalNamespace
          ? null
@@ -1327,34 +1558,36 @@ public sealed partial class AuditGenerator
       containers.Reverse();
 
       var hintParts = new List<string>(containers.Count + 2);
-      var needsHashSuffix = false;
+      var needsHashSuffix = HasCaseInsensitiveNameCollision(typeSymbol, compilation);
 
       if (ns is not null)
       {
-         if (ns.IndexOf('_') >= 0)
+         if (ns.IndexOf('_') >= 0 || ns.IndexOf('@') >= 0)
          {
             needsHashSuffix = true;
          }
 
-         hintParts.Add(ns);
+         hintParts.Add(ns.Replace("@", string.Empty));
       }
 
       for (var i = 0; i < containers.Count; i++)
       {
-         if (containers[i].Name.IndexOf('_') >= 0)
+         var containerName = containers[i].Name;
+
+         if (containerName.IndexOf('_') >= 0 || containerName.IndexOf('@') >= 0)
          {
             needsHashSuffix = true;
          }
 
-         hintParts.Add(containers[i].Name);
+         hintParts.Add(containerName.Replace("@", string.Empty));
       }
 
-      if (typeSymbol.Name.IndexOf('_') >= 0)
+      if (typeSymbol.Name.IndexOf('_') >= 0 || typeSymbol.Name.IndexOf('@') >= 0)
       {
          needsHashSuffix = true;
       }
 
-      hintParts.Add(typeSymbol.Name);
+      hintParts.Add(typeSymbol.Name.Replace("@", string.Empty));
 
       var hintName = string.Join("_", hintParts);
 
@@ -1371,6 +1604,63 @@ public sealed partial class AuditGenerator
          typeSymbol.Name,
          hintName,
          typeSymbol.IsValueType);
+   }
+
+   private static bool HasCaseInsensitiveNameCollision(INamedTypeSymbol typeSymbol, Compilation compilation)
+   {
+      if (!typeSymbol.ContainingNamespace.IsGlobalNamespace)
+      {
+         var nsSegments = new List<INamespaceSymbol>();
+
+         for (var ns = typeSymbol.ContainingNamespace; ns is not null && !ns.IsGlobalNamespace; ns = ns.ContainingNamespace)
+         {
+            nsSegments.Add(ns);
+         }
+
+         for (var i = 0; i < nsSegments.Count; i++)
+         {
+            var seg = nsSegments[i];
+            var parentNs = seg.ContainingNamespace ?? compilation.GlobalNamespace;
+            var matches = 0;
+
+            foreach (var sibling in parentNs.GetNamespaceMembers())
+            {
+               if (string.Equals(sibling.Name, seg.Name, StringComparison.OrdinalIgnoreCase))
+               {
+                  matches++;
+
+                  if (matches > 1)
+                  {
+                     return true;
+                  }
+               }
+            }
+         }
+      }
+
+      for (var current = typeSymbol; current is not null; current = current.ContainingType)
+      {
+         var siblings = current.ContainingType is not null
+            ? current.ContainingType.GetTypeMembers()
+            : current.ContainingNamespace.GetTypeMembers();
+
+         var matches = 0;
+
+         for (var i = 0; i < siblings.Length; i++)
+         {
+            if (string.Equals(siblings[i].Name, current.Name, StringComparison.OrdinalIgnoreCase))
+            {
+               matches++;
+
+               if (matches > 1)
+               {
+                  return true;
+               }
+            }
+         }
+      }
+
+      return false;
    }
 
    private static string BuildCanonicalMetadataKey(
@@ -1481,7 +1771,9 @@ public sealed partial class AuditGenerator
             ? ulongEnum.ToString(CultureInfo.InvariantCulture)
             : Convert.ToInt64(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture);
 
-         return $"({fqn}){raw}";
+         return raw.StartsWith("-", StringComparison.Ordinal)
+            ? $"({fqn})({raw})"
+            : $"({fqn}){raw}";
       }
 
       return value switch
@@ -1507,6 +1799,11 @@ public sealed partial class AuditGenerator
 
    private static bool IsTypeEffectivelyPublic(ITypeSymbol type)
    {
+      if (type is IPointerTypeSymbol or IFunctionPointerTypeSymbol)
+      {
+         return false;
+      }
+
       if (type is IArrayTypeSymbol array)
       {
          return IsTypeEffectivelyPublic(array.ElementType);
@@ -1523,17 +1820,17 @@ public sealed partial class AuditGenerator
                return false;
             }
 
-            current = current.ContainingType;
-         }
+            var typeArgs = current.TypeArguments;
 
-         var typeArgs = named.TypeArguments;
-
-         for (var i = 0; i < typeArgs.Length; i++)
-         {
-            if (!IsTypeEffectivelyPublic(typeArgs[i]))
+            for (var i = 0; i < typeArgs.Length; i++)
             {
-               return false;
+               if (!IsTypeEffectivelyPublic(typeArgs[i]))
+               {
+                  return false;
+               }
             }
+
+            current = current.ContainingType;
          }
       }
 

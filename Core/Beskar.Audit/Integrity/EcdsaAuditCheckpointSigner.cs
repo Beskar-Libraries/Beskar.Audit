@@ -92,6 +92,7 @@ public sealed class EcdsaAuditCheckpointSigner : IAuditCheckpointSigner, IDispos
       try
       {
          ecdsa.ImportFromPem(privateKeyPem);
+         ValidateHasPrivateKey(ecdsa);
          return new EcdsaAuditCheckpointSigner(ecdsa, keyId, ownsKey: true);
       }
       catch
@@ -149,6 +150,35 @@ public sealed class EcdsaAuditCheckpointSigner : IAuditCheckpointSigner, IDispos
       }
    }
 
+   private static void ValidateHasPrivateKey(ECDsa ecdsa)
+   {
+      ECParameters parameters;
+
+      try
+      {
+         parameters = ecdsa.ExportParameters(includePrivateParameters: true);
+      }
+      catch (CryptographicException ex)
+      {
+         throw new ArgumentException("PEM input does not contain a private ECDSA key.", nameof(ecdsa), ex);
+      }
+
+      try
+      {
+         if (parameters.D is null || parameters.D.Length == 0)
+         {
+            throw new ArgumentException("PEM input does not contain a private ECDSA key.", nameof(ecdsa));
+         }
+      }
+      finally
+      {
+         if (parameters.D is not null)
+         {
+            CryptographicOperations.ZeroMemory(parameters.D);
+         }
+      }
+   }
+
    private static void ValidateNistP256(ECDsa ecdsa)
    {
       if (ecdsa.KeySize != 256)
@@ -160,8 +190,9 @@ public sealed class EcdsaAuditCheckpointSigner : IAuditCheckpointSigner, IDispos
       var oid = parameters.Curve.Oid?.Value;
       var expectedOid = ECCurve.NamedCurves.nistP256.Oid.Value;
 
-      if (!string.IsNullOrEmpty(oid)
-         && !string.Equals(oid, expectedOid, StringComparison.Ordinal))
+      if (!parameters.Curve.IsNamed
+         || string.IsNullOrEmpty(oid)
+         || !string.Equals(oid, expectedOid, StringComparison.Ordinal))
       {
          throw new ArgumentException("ECDSA key must use the NIST P-256 curve.", nameof(ecdsa));
       }

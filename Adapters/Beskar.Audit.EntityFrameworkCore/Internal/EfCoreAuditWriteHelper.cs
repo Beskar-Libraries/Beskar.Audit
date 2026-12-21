@@ -33,7 +33,8 @@ internal static class EfCoreAuditWriteHelper
       AuditRecord record,
       bool enableTransactionalHashChain,
       bool enableOutbox,
-      IAuditHasher? hasher)
+      IAuditHasher? hasher,
+      HashSet<string>? staleHeadScopes = null)
    {
       var effective = record;
       EfCoreScopeHeadSnapshot? headSnapshot = null;
@@ -50,6 +51,21 @@ internal static class EfCoreAuditWriteHelper
          var heads = db.Set<AuditScopeHeadEntity>();
          var head = FindLocalHead(heads, scopeKey);
          var wasAdded = false;
+
+         if (head is not null && staleHeadScopes is not null && staleHeadScopes.Remove(scopeKey))
+         {
+            var localEntry = db.Entry(head);
+
+            if (localEntry.State != EntityState.Added)
+            {
+               localEntry.Reload();
+
+               if (localEntry.State == EntityState.Detached)
+               {
+                  head = null;
+               }
+            }
+         }
 
          if (head is null)
          {
@@ -65,20 +81,34 @@ internal static class EfCoreAuditWriteHelper
 
          headSnapshot = CaptureHeadSnapshot(db, head, wasAdded);
          effective = StampRecordWithHead(record, head, hasher);
+
+         if (!wasAdded)
+         {
+            MarkHeadPropertiesModified(db, head);
+         }
       }
 
       var entryEntity = AuditEntryEntity.FromRecord(effective);
-      db.Set<AuditEntryEntity>().Add(entryEntity);
 
-      AuditOutboxEntity? outboxEntity = null;
-
-      if (enableOutbox)
+      try
       {
-         outboxEntity = CreateOutboxEntity(effective);
-         db.Set<AuditOutboxEntity>().Add(outboxEntity);
-      }
+         db.Set<AuditEntryEntity>().Add(entryEntity);
 
-      return new EfCoreStagedAuditItem(effective, entryEntity, outboxEntity, headSnapshot);
+         AuditOutboxEntity? outboxEntity = null;
+
+         if (enableOutbox)
+         {
+            outboxEntity = CreateOutboxEntity(effective);
+            db.Set<AuditOutboxEntity>().Add(outboxEntity);
+         }
+
+         return new EfCoreStagedAuditItem(effective, entryEntity, outboxEntity, headSnapshot);
+      }
+      catch
+      {
+         RollbackPartialStage(db, entryEntity, headSnapshot);
+         throw;
+      }
    }
 
    public static async ValueTask<EfCoreStagedAuditItem> StageRecordWithTrackingAsync(
@@ -87,7 +117,8 @@ internal static class EfCoreAuditWriteHelper
       bool enableTransactionalHashChain,
       bool enableOutbox,
       IAuditHasher? hasher,
-      CancellationToken ct)
+      CancellationToken ct,
+      HashSet<string>? staleHeadScopes = null)
    {
       var effective = record;
       EfCoreScopeHeadSnapshot? headSnapshot = null;
@@ -105,6 +136,21 @@ internal static class EfCoreAuditWriteHelper
          var head = FindLocalHead(heads, scopeKey);
          var wasAdded = false;
 
+         if (head is not null && staleHeadScopes is not null && staleHeadScopes.Remove(scopeKey))
+         {
+            var localEntry = db.Entry(head);
+
+            if (localEntry.State != EntityState.Added)
+            {
+               await localEntry.ReloadAsync(ct).ConfigureAwait(false);
+
+               if (localEntry.State == EntityState.Detached)
+               {
+                  head = null;
+               }
+            }
+         }
+
          if (head is null)
          {
             head = await heads.FirstOrDefaultAsync(h => h.ScopeKey == scopeKey, ct).ConfigureAwait(false);
@@ -119,20 +165,123 @@ internal static class EfCoreAuditWriteHelper
 
          headSnapshot = CaptureHeadSnapshot(db, head, wasAdded);
          effective = StampRecordWithHead(record, head, hasher);
+
+         if (!wasAdded)
+         {
+            MarkHeadPropertiesModified(db, head);
+         }
       }
 
       var entryEntity = AuditEntryEntity.FromRecord(effective);
-      db.Set<AuditEntryEntity>().Add(entryEntity);
 
-      AuditOutboxEntity? outboxEntity = null;
-
-      if (enableOutbox)
+      try
       {
-         outboxEntity = CreateOutboxEntity(effective);
-         db.Set<AuditOutboxEntity>().Add(outboxEntity);
+         db.Set<AuditEntryEntity>().Add(entryEntity);
+
+         AuditOutboxEntity? outboxEntity = null;
+
+         if (enableOutbox)
+         {
+            outboxEntity = CreateOutboxEntity(effective);
+            db.Set<AuditOutboxEntity>().Add(outboxEntity);
+         }
+
+         return new EfCoreStagedAuditItem(effective, entryEntity, outboxEntity, headSnapshot);
+      }
+      catch
+      {
+         RollbackPartialStage(db, entryEntity, headSnapshot);
+         throw;
+      }
+   }
+
+   private static void RollbackPartialStage(
+      DbContext db,
+      AuditEntryEntity entryEntity,
+      EfCoreScopeHeadSnapshot? headSnapshot)
+   {
+      var entry = db.Entry(entryEntity);
+
+      if (entry.State == EntityState.Added)
+      {
+         entry.State = EntityState.Detached;
       }
 
-      return new EfCoreStagedAuditItem(effective, entryEntity, outboxEntity, headSnapshot);
+      if (headSnapshot is { } snapshot)
+      {
+         RestoreHeadSnapshot(db, snapshot);
+      }
+   }
+
+   private static void RestoreHeadSnapshot(DbContext db, EfCoreScopeHeadSnapshot snapshot)
+   {
+      var headEntry = db.Entry(snapshot.Head);
+
+      if (snapshot.WasAdded)
+      {
+         headEntry.State = EntityState.Detached;
+      }
+      else
+      {
+         snapshot.Head.LastSequence = snapshot.OriginalLastSequence;
+         snapshot.Head.LastHash = snapshot.OriginalLastHash;
+         snapshot.Head.UpdatedAtUtcTicks = snapshot.OriginalUpdatedAtUtcTicks;
+         snapshot.Head.Version = snapshot.OriginalVersion;
+         headEntry.State = snapshot.OriginalState;
+      }
+   }
+
+   public static void TrackStagedItem(EfCorePendingAuditBatch batch, in EfCoreStagedAuditItem staged)
+   {
+      batch.StagedEntries.Add(staged.Entry);
+
+      if (staged.Outbox is not null)
+      {
+         batch.StagedOutbox.Add(staged.Outbox);
+      }
+
+      if (staged.HeadSnapshot is { } headSnapshot)
+      {
+         batch.HeadSnapshots.TryAdd(headSnapshot.Head.ScopeKey, headSnapshot);
+      }
+   }
+
+   public static void RollbackBatch(DbContext db, EfCorePendingAuditBatch batch)
+   {
+      for (var i = 0; i < batch.StagedEntries.Count; i++)
+      {
+         db.Entry(batch.StagedEntries[i]).State = EntityState.Detached;
+      }
+
+      for (var i = 0; i < batch.StagedOutbox.Count; i++)
+      {
+         db.Entry(batch.StagedOutbox[i]).State = EntityState.Detached;
+      }
+
+      foreach (var snapshot in batch.HeadSnapshots.Values)
+      {
+         RestoreHeadSnapshot(db, snapshot);
+      }
+
+      batch.StagedEntries.Clear();
+      batch.StagedOutbox.Clear();
+      batch.HeadSnapshots.Clear();
+      batch.DeferredAdded.Clear();
+   }
+
+   private static void MarkHeadPropertiesModified(DbContext db, AuditScopeHeadEntity head)
+   {
+      var headEntry = db.Entry(head);
+
+      if (headEntry.State == EntityState.Added)
+      {
+         return;
+      }
+
+      headEntry.Property(static h => h.LastSequence).IsModified = true;
+      headEntry.Property(static h => h.LastHash).IsModified = true;
+      headEntry.Property(static h => h.UpdatedAtUtcTicks).IsModified = true;
+      headEntry.Property(static h => h.Version).IsModified = true;
    }
 
    public static AuditRecord StampRecordWithHead(
@@ -174,11 +323,13 @@ internal static class EfCoreAuditWriteHelper
 
    private static AuditScopeHeadEntity CreateInitialHead(string scopeKey, AuditRecord record)
    {
+      var normalizedScope = record.ScopeKey;
+
       return new AuditScopeHeadEntity
       {
          ScopeKey = scopeKey,
-         ScopeType = record.ScopeType,
-         ScopeId = record.ScopeId,
+         ScopeType = normalizedScope.ScopeType,
+         ScopeId = normalizedScope.ScopeId,
          LastSequence = 0,
          LastHash = AuditHash.Genesis.Value,
          UpdatedAtUtcTicks = record.OccurredAtUtc.UtcTicks,

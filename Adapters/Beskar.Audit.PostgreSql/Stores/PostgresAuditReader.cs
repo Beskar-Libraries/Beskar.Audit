@@ -108,7 +108,7 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
       AuditCheckpoint? expectedCheckpoint,
       IAuditCheckpointSigner? checkpointVerifier = null,
       CancellationToken ct = default)
-      => PostgresChainVerificationHelper.VerifyRangeAsync(
+      => PostgresChainVerificationHelper.VerifyCheckedRangeAsync(
          scope,
          QueryChainOrderedAsync(scope, minSequenceExclusive: 0, ct),
          AuditSequenceNumber.First,
@@ -167,7 +167,7 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
             "End checkpoint scope does not match start checkpoint scope.");
       }
 
-      return await PostgresChainVerificationHelper.VerifyRangeAsync(
+      return await PostgresChainVerificationHelper.VerifyCheckedRangeAsync(
          startCheckpoint.Scope,
          QueryChainOrderedAsync(startCheckpoint.Scope, startCheckpoint.UpToSequence.Value, ct),
          startCheckpoint.UpToSequence.Next(),
@@ -346,12 +346,34 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
          totalDeleted += await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
       }
 
+      if (TryComputeCutoffTicks(now, policy.DefaultRetention, out var defaultCutoffTicks))
+      {
+         var definedSeverities = new short[allSeverities.Length];
+
+         for (var i = 0; i < allSeverities.Length; i++)
+         {
+            definedSeverities[i] = (short)allSeverities[i];
+         }
+
+         await using var command = connection.CreateCommand();
+         command.Transaction = transaction;
+         PostgresQuerySqlBuilder.PopulateUndefinedSeverityPurgeCommand(
+            command,
+            _layout,
+            definedSeverities,
+            defaultCutoffTicks,
+            overriddenCategories,
+            holds);
+
+         totalDeleted += await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+      }
+
       await transaction.CommitAsync(ct).ConfigureAwait(false);
 
       return totalDeleted;
    }
 
-   private async IAsyncEnumerable<AuditRecord> QueryChainOrderedAsync(
+   private async IAsyncEnumerable<PostgresVerifiedRecord> QueryChainOrderedAsync(
       AuditScopeKey scope,
       long minSequenceExclusive,
       [EnumeratorCancellation] CancellationToken ct = default)
@@ -365,7 +387,11 @@ public sealed class PostgresAuditReader : IAuditReader, IAuditPurgeable, IAuditC
 
       while (await reader.ReadAsync(ct).ConfigureAwait(false))
       {
-         yield return ReadAuditRecord(reader);
+         var rawSeverityValue = reader.GetInt16(6);
+         var isInvalidSeverity = rawSeverityValue is < byte.MinValue or > byte.MaxValue
+            || !((AuditSeverity)(byte)rawSeverityValue).IsFastDefined();
+
+         yield return new PostgresVerifiedRecord(ReadAuditRecord(reader), isInvalidSeverity);
       }
    }
 

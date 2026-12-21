@@ -24,12 +24,16 @@ public static class MqttAuditBuilderExtensions
          ArgumentNullException.ThrowIfNull(builder);
 
          var options = CreateSinkOptions(configure);
+         var sinkKey = new object();
 
-         builder.Services.AddSingleton<IAuditSink>(provider =>
+         builder.Services.AddKeyedSingleton(sinkKey, (provider, _) =>
             new MqttAuditSink(provider.GetRequiredService<IMqttClient>(), options));
 
-         builder.Services.TryAddSingleton(static provider =>
-            provider.GetServices<IAuditSink>().OfType<MqttAuditSink>().Last());
+         builder.Services.AddSingleton<IAuditSink>(provider =>
+            provider.GetRequiredKeyedService<MqttAuditSink>(sinkKey));
+
+         builder.Services.Replace(ServiceDescriptor.Singleton(provider =>
+            provider.GetRequiredKeyedService<MqttAuditSink>(sinkKey)));
 
          return builder;
       }
@@ -45,11 +49,15 @@ public static class MqttAuditBuilderExtensions
          ArgumentNullException.ThrowIfNull(client);
 
          var options = CreateSinkOptions(configure);
+         var sinkKey = new object();
 
-         builder.Services.AddSingleton<IAuditSink>(_ => new MqttAuditSink(client, options));
+         builder.Services.AddKeyedSingleton(sinkKey, (_, _) => new MqttAuditSink(client, options));
 
-         builder.Services.TryAddSingleton(static provider =>
-            provider.GetServices<IAuditSink>().OfType<MqttAuditSink>().Last());
+         builder.Services.AddSingleton<IAuditSink>(provider =>
+            provider.GetRequiredKeyedService<MqttAuditSink>(sinkKey));
+
+         builder.Services.Replace(ServiceDescriptor.Singleton(provider =>
+            provider.GetRequiredKeyedService<MqttAuditSink>(sinkKey)));
 
          return builder;
       }

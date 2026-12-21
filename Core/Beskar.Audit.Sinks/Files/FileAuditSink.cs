@@ -23,6 +23,8 @@ public sealed class FileAuditSink
 
    private readonly FileAuditSinkOptions _options;
    private readonly IAuditHasher _hasher;
+   private readonly string _directoryPath;
+   private readonly string _filePrefix;
    private readonly string _normalizedDirectoryPrefix;
    private readonly SemaphoreSlim _ioGate = new(1, 1);
 
@@ -47,7 +49,11 @@ public sealed class FileAuditSink
       ValidateFilePrefix(options.FilePrefix);
 
       var fullDir = Path.GetFullPath(_options.DirectoryPath);
-      _normalizedDirectoryPrefix = Path.TrimEndingDirectorySeparator(fullDir) + Path.DirectorySeparatorChar;
+      _directoryPath = fullDir;
+      _filePrefix = _options.FilePrefix;
+      _normalizedDirectoryPrefix = Path.EndsInDirectorySeparator(fullDir)
+         ? fullDir
+         : fullDir + Path.DirectorySeparatorChar;
 
       Directory.CreateDirectory(fullDir);
    }
@@ -166,12 +172,12 @@ public sealed class FileAuditSink
    /// <summary>Returns all NDJSON segment file paths ordered chronologically by filename.</summary>
    public IReadOnlyList<string> GetLogFiles()
    {
-      if (!Directory.Exists(_options.DirectoryPath))
+      if (!Directory.Exists(_directoryPath))
       {
          return [];
       }
 
-      var files = Directory.GetFiles(_options.DirectoryPath, $"{_options.FilePrefix}-*.ndjson");
+      var files = Directory.GetFiles(_directoryPath, $"{_filePrefix}-*.ndjson");
       Array.Sort(files, StringComparer.Ordinal);
       return files;
    }
@@ -214,10 +220,83 @@ public sealed class FileAuditSink
    }
 
    /// <inheritdoc />
-   public ValueTask<AuditChainVerificationResult> VerifyChainAsync(
+   public async ValueTask<AuditChainVerificationResult> VerifyChainAsync(
       AuditScopeKey scope,
       CancellationToken ct = default)
-      => AuditSinkChainVerifier.VerifyScopeAsync(this, scope, _hasher, ct);
+   {
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+      await _ioGate.WaitAsync(ct).ConfigureAwait(false);
+
+      try
+      {
+         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+         if (_stream is not null)
+         {
+            await _stream.FlushAsync(ct).ConfigureAwait(false);
+         }
+
+         var files = GetLogFiles();
+         var records = new List<AuditRecord>();
+
+         for (var i = 0; i < files.Count; i++)
+         {
+            await using var stream = new FileStream(files[i], FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var endsWithNewline = EndsWithNewline(stream);
+            stream.Position = 0;
+
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+
+            var lineNumber = 0;
+            var currentLine = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+
+            while (currentLine is not null)
+            {
+               var nextLine = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+               var line = currentLine;
+               currentLine = nextLine;
+               lineNumber++;
+
+               if (string.IsNullOrWhiteSpace(line))
+               {
+                  continue;
+               }
+
+               if (!TryParseLine(line, out var record, rejectUndefinedSeverity: true) || record is null)
+               {
+                  var isUnterminatedEofLine = !endsWithNewline && nextLine is null;
+
+                  if (isUnterminatedEofLine && !line.AsSpan().TrimEnd().EndsWith("}".AsSpan(), StringComparison.Ordinal))
+                  {
+                     continue;
+                  }
+
+                  return AuditChainVerificationResult.Failed(
+                     0,
+                     AuditSequenceNumber.Genesis,
+                     AuditHash.Empty,
+                     AuditRecordId.Empty,
+                     AuditChainFailureReason.HashMismatch,
+                     string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Corrupted or unparseable audit record at line {lineNumber} in '{Path.GetFileName(files[i])}'."));
+               }
+
+               if (record.ScopeKey.Equals(scope))
+               {
+                  records.Add(record);
+               }
+            }
+         }
+
+         return AuditSinkChainVerifier.VerifyRecords(records, _hasher);
+      }
+      finally
+      {
+         _ioGate.Release();
+      }
+   }
 
    /// <inheritdoc />
    public async ValueTask<long> PurgeExpiredAsync(
@@ -226,6 +305,7 @@ public sealed class FileAuditSink
       CancellationToken ct = default)
    {
       ArgumentNullException.ThrowIfNull(policy);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
       var now = nowUtc ?? DateTimeOffset.UtcNow;
       long removed = 0;
@@ -234,6 +314,8 @@ public sealed class FileAuditSink
 
       try
       {
+         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
          await CloseActiveStreamAsync(ct).ConfigureAwait(false);
 
          var files = GetLogFiles();
@@ -242,7 +324,7 @@ public sealed class FileAuditSink
          for (var i = 0; i < files.Count; i++)
          {
             var filePath = files[i];
-            var kept = new List<AuditRecord>();
+            var kept = new List<(AuditRecord? Record, string? RawLine)>();
             var fileRemoved = 0;
 
             await using (var input = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
@@ -263,7 +345,11 @@ public sealed class FileAuditSink
                         continue;
                      }
 
-                     kept.Add(record);
+                     kept.Add((record, null));
+                  }
+                  else
+                  {
+                     kept.Add((null, line));
                   }
                }
             }
@@ -283,20 +369,49 @@ public sealed class FileAuditSink
             {
                var tempPath = filePath + ".tmp";
 
-               await using (var output = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 16384, useAsync: true))
+               try
                {
-                  for (var k = 0; k < kept.Count; k++)
+                  await using (var output = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 16384, useAsync: true))
                   {
-                     lineBuffer.ResetWrittenCount();
-                     AuditNdjsonCodec.WriteLine(lineBuffer, kept[k]);
-                     await output.WriteAsync(lineBuffer.WrittenMemory, ct).ConfigureAwait(false);
+                     for (var k = 0; k < kept.Count; k++)
+                     {
+                        var entry = kept[k];
+
+                        if (entry.Record is not null)
+                        {
+                           lineBuffer.ResetWrittenCount();
+                           AuditNdjsonCodec.WriteLine(lineBuffer, entry.Record);
+                           await output.WriteAsync(lineBuffer.WrittenMemory, ct).ConfigureAwait(false);
+                        }
+                        else if (entry.RawLine is not null)
+                        {
+                           var rawBytes = Encoding.UTF8.GetBytes(entry.RawLine + "\n");
+                           await output.WriteAsync(rawBytes, ct).ConfigureAwait(false);
+                        }
+                     }
+
+                     await output.FlushAsync(ct).ConfigureAwait(false);
+                     output.Flush(flushToDisk: true);
                   }
 
-                  await output.FlushAsync(ct).ConfigureAwait(false);
-                  output.Flush(flushToDisk: true);
+                  File.Move(tempPath, filePath, overwrite: true);
                }
+               catch
+               {
+                  try
+                  {
+                     if (File.Exists(tempPath))
+                     {
+                        File.Delete(tempPath);
+                     }
+                  }
+                  catch
+                  {
+                     // ignored
+                  }
 
-               File.Move(tempPath, filePath, overwrite: true);
+                  throw;
+               }
             }
          }
       }
@@ -312,6 +427,7 @@ public sealed class FileAuditSink
    public async ValueTask DeleteFilesAsync(IReadOnlyList<string> filesToDelete, CancellationToken ct = default)
    {
       ArgumentNullException.ThrowIfNull(filesToDelete);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
       if (filesToDelete.Count == 0)
       {
@@ -344,6 +460,8 @@ public sealed class FileAuditSink
 
       try
       {
+         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
          if (_currentFilePath is not null)
          {
             var currentFull = Path.GetFullPath(_currentFilePath);
@@ -372,6 +490,43 @@ public sealed class FileAuditSink
       }
    }
 
+   internal async ValueTask QuarantineFileAsync(string filePath, CancellationToken ct = default)
+   {
+      ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+      var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+      var fullPath = Path.GetFullPath(filePath);
+
+      if (!fullPath.StartsWith(_normalizedDirectoryPrefix, comparison))
+      {
+         throw new ArgumentException($"Path '{filePath}' is outside the audit sink directory.", nameof(filePath));
+      }
+
+      await _ioGate.WaitAsync(ct).ConfigureAwait(false);
+
+      try
+      {
+         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+         if (_currentFilePath is not null
+            && string.Equals(Path.GetFullPath(_currentFilePath), fullPath, comparison))
+         {
+            await CloseActiveStreamAsync(ct).ConfigureAwait(false);
+         }
+
+         if (File.Exists(fullPath))
+         {
+            var quarantinePath = fullPath + ".corrupt";
+            File.Move(fullPath, quarantinePath, overwrite: true);
+         }
+      }
+      finally
+      {
+         _ioGate.Release();
+      }
+   }
+
    internal async ValueTask<IReadOnlyList<string>> RotateAndSnapshotClosedSegmentsAsync(CancellationToken ct = default)
    {
       ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -390,9 +545,12 @@ public sealed class FileAuditSink
       }
    }
 
-   internal static async Task<List<AuditRecord>> ReadFilesAsync(IReadOnlyList<string> filePaths, CancellationToken ct = default)
+   internal static async Task<(List<AuditRecord> Records, int CorruptLineCount)> ReadFilesWithStatusAsync(
+      IReadOnlyList<string> filePaths,
+      CancellationToken ct = default)
    {
       var results = new List<AuditRecord>();
+      var corruptLines = 0;
 
       for (var i = 0; i < filePaths.Count; i++)
       {
@@ -417,10 +575,20 @@ public sealed class FileAuditSink
             {
                results.Add(record);
             }
+            else
+            {
+               corruptLines++;
+            }
          }
       }
 
-      return results;
+      return (results, corruptLines);
+   }
+
+   internal static async Task<List<AuditRecord>> ReadFilesAsync(IReadOnlyList<string> filePaths, CancellationToken ct = default)
+   {
+      var (records, _) = await ReadFilesWithStatusAsync(filePaths, ct).ConfigureAwait(false);
+      return records;
    }
 
    /// <inheritdoc />
@@ -440,7 +608,6 @@ public sealed class FileAuditSink
       finally
       {
          _ioGate.Release();
-         _ioGate.Dispose();
       }
    }
 
@@ -467,16 +634,19 @@ public sealed class FileAuditSink
       finally
       {
          _ioGate.Release();
-         _ioGate.Dispose();
       }
    }
 
    private async Task<List<AuditRecord>> ReadAllMatchingAsync(AuditQuery query, CancellationToken ct)
    {
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
       await _ioGate.WaitAsync(ct).ConfigureAwait(false);
 
       try
       {
+         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
          if (_stream is not null)
          {
             await _stream.FlushAsync(ct).ConfigureAwait(false);
@@ -520,10 +690,18 @@ public sealed class FileAuditSink
          && _options.MaxFileSizeBytes > 0
          && _stream.Length + incomingBytes > _options.MaxFileSizeBytes)
       {
-         _stream.Flush();
-         _stream.Dispose();
+         var oldStream = _stream;
          _stream = null;
          _currentFilePath = null;
+
+         try
+         {
+            oldStream.Flush();
+         }
+         finally
+         {
+            oldStream.Dispose();
+         }
       }
 
       if (_stream is null)
@@ -536,9 +714,9 @@ public sealed class FileAuditSink
             _segmentCounter++;
             var fileName = string.Create(
                CultureInfo.InvariantCulture,
-               $"{_options.FilePrefix}-{stamp}-{_segmentCounter:D8}.ndjson");
+               $"{_filePrefix}-{stamp}-{_segmentCounter:D8}.ndjson");
 
-            candidatePath = Path.Combine(_options.DirectoryPath, fileName);
+            candidatePath = Path.Combine(_directoryPath, fileName);
          }
          while (File.Exists(candidatePath));
 
@@ -595,7 +773,19 @@ public sealed class FileAuditSink
       }
    }
 
-   private static bool TryParseLine(string line, out AuditRecord? record)
+   private static bool EndsWithNewline(FileStream stream)
+   {
+      if (stream.Length == 0)
+      {
+         return true;
+      }
+
+      stream.Seek(-1, SeekOrigin.End);
+      var lastByte = stream.ReadByte();
+      return lastByte is '\n' or '\r';
+   }
+
+   private static bool TryParseLine(string line, out AuditRecord? record, bool rejectUndefinedSeverity = false)
    {
       var byteCount = Encoding.UTF8.GetByteCount(line);
       Span<byte> stackBuffer = stackalloc byte[StackReadByteThreshold];
@@ -604,6 +794,6 @@ public sealed class FileAuditSink
          : new SpanOwner<byte>(byteCount, clearArray: false);
 
       var written = Encoding.UTF8.GetBytes(line.AsSpan(), owner.Span);
-      return AuditNdjsonCodec.TryDeserializeLine(owner.Span[..written], out record);
+      return AuditNdjsonCodec.TryDeserializeLine(owner.Span[..written], out record, rejectUndefinedSeverity);
    }
 }

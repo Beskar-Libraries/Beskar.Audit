@@ -1,10 +1,12 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using Beskar.Audit.Context;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Interfaces;
 using Beskar.Audit.Contracts.Models;
 using Beskar.Audit.Contracts.Primitives;
+using Beskar.Audit.DependencyInjection;
 using Beskar.Audit.Integrity;
 using Beskar.Audit.Security;
 using Beskar.Audit.Telemetry;
@@ -94,9 +96,9 @@ public sealed class AuditRecorder : IAuditRecorder
          payloadUtf8: payloadUtf8,
          extraUtf8: extraUtf8,
          in context,
-         activeOperation);
+         inheritActorFromContext: true);
 
-      return WriteAndTrackAsync(record, startTimestamp, ct);
+      return WriteAndTrackAsync(record, startTimestamp, activeOperation, ct);
    }
 
    /// <inheritdoc />
@@ -161,9 +163,9 @@ public sealed class AuditRecorder : IAuditRecorder
          payloadUtf8: payloadUtf8,
          extraUtf8: extraUtf8,
          in context,
-         activeOperation);
+         inheritActorFromContext: true);
 
-      return WriteAndTrackNullableAsync(record, startTimestamp, ct);
+      return WriteAndTrackNullableAsync(record, startTimestamp, activeOperation, ct);
    }
 
    /// <inheritdoc />
@@ -178,11 +180,66 @@ public sealed class AuditRecorder : IAuditRecorder
       AuditSeverity severity = AuditSeverity.Info,
       string? category = null,
       CancellationToken ct = default)
+      => RecordRawCoreAsync(
+         eventCode,
+         scopeType,
+         scopeId,
+         actorId,
+         targetId,
+         fields,
+         message,
+         severity,
+         category,
+         isOperationSummary: false,
+         ct);
+
+   internal ValueTask<AuditRecord> RecordOperationSummaryAsync(
+      string eventCode,
+      string? scopeType,
+      string? scopeId,
+      string? actorId,
+      string? targetId,
+      AuditExtraFieldsAction? fields,
+      string? message,
+      AuditSeverity severity,
+      string? category,
+      CancellationToken ct)
+      => RecordRawCoreAsync(
+         eventCode,
+         scopeType,
+         scopeId,
+         actorId,
+         targetId,
+         fields,
+         message,
+         severity,
+         category,
+         isOperationSummary: true,
+         ct);
+
+   private ValueTask<AuditRecord> RecordRawCoreAsync(
+      string eventCode,
+      string? scopeType,
+      string? scopeId,
+      string? actorId,
+      string? targetId,
+      AuditExtraFieldsAction? fields,
+      string? message,
+      AuditSeverity severity,
+      string? category,
+      bool isOperationSummary,
+      CancellationToken ct)
    {
       ArgumentException.ThrowIfNullOrWhiteSpace(eventCode);
 
       var startTimestamp = _options.TimeProvider.GetTimestamp();
       var context = ResolveContext(out var activeOperation);
+
+      if (isOperationSummary)
+      {
+         activeOperation = null;
+      }
+
       var resolvedCategory = !string.IsNullOrWhiteSpace(category)
          ? category
          : ExtractCategory(eventCode);
@@ -208,9 +265,9 @@ public sealed class AuditRecorder : IAuditRecorder
          payloadUtf8: payloadUtf8,
          extraUtf8: ReadOnlyMemory<byte>.Empty,
          in context,
-         activeOperation);
+         inheritActorFromContext: !isOperationSummary);
 
-      return WriteAndTrackAsync(record, startTimestamp, ct);
+      return WriteAndTrackAsync(record, startTimestamp, activeOperation, ct);
    }
 
    /// <inheritdoc />
@@ -281,11 +338,9 @@ public sealed class AuditRecorder : IAuditRecorder
       ReadOnlyMemory<byte> payloadUtf8,
       ReadOnlyMemory<byte> extraUtf8,
       in AuditContextData context,
-      AuditOperationScope? activeOperation)
+      bool inheritActorFromContext)
    {
-      activeOperation?.IncrementChildCount();
-
-      var resolvedActor = string.IsNullOrEmpty(actorId) ? context.ActorId : actorId;
+      var resolvedActor = string.IsNullOrEmpty(actorId) && inheritActorFromContext ? context.ActorId : actorId;
       var nowUtc = _options.TimeProvider.GetUtcNow();
       var recordId = AuditRecordId.NewId(nowUtc);
 
@@ -316,11 +371,12 @@ public sealed class AuditRecorder : IAuditRecorder
    private ValueTask<AuditRecord> WriteAndTrackAsync(
       AuditRecord draft,
       long startTimestamp,
+      AuditOperationScope? activeOperation,
       CancellationToken ct)
    {
       if (_options.HashChainMode == AuditHashChainMode.InRecorder)
       {
-         return WriteChainedAndTrackAsync(draft, startTimestamp, ct);
+         return WriteChainedAndTrackAsync(draft, startTimestamp, activeOperation, ct);
       }
 
       var activity = _options.EnableTracing
@@ -343,12 +399,13 @@ public sealed class AuditRecorder : IAuditRecorder
       if (writeTask.IsCompletedSuccessfully)
       {
          writeTask.GetAwaiter().GetResult();
+         activeOperation?.IncrementChildCount();
          _metrics.RecordEvent(draft.EventCode, draft.Severity, _options.TimeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
          activity?.Dispose();
          return ValueTask.FromResult(draft);
       }
 
-      return AwaitWriteAsync(writeTask, draft, startTimestamp, _options.TimeProvider, _metrics, activity);
+      return AwaitWriteAsync(writeTask, draft, startTimestamp, _options.TimeProvider, _metrics, activeOperation, activity);
 
       static async ValueTask<AuditRecord> AwaitWriteAsync(
          ValueTask pending,
@@ -356,11 +413,13 @@ public sealed class AuditRecorder : IAuditRecorder
          long ts,
          TimeProvider timeProvider,
          AuditMetrics metrics,
+         AuditOperationScope? operation,
          Activity? act)
       {
          try
          {
             await pending.ConfigureAwait(false);
+            operation?.IncrementChildCount();
             metrics.RecordEvent(rec.EventCode, rec.Severity, timeProvider.GetElapsedTime(ts).TotalMilliseconds);
             return rec;
          }
@@ -379,14 +438,15 @@ public sealed class AuditRecorder : IAuditRecorder
    private ValueTask<AuditRecord> WriteChainedAndTrackAsync(
       AuditRecord draft,
       long startTimestamp,
+      AuditOperationScope? activeOperation,
       CancellationToken ct)
    {
       var scopeKey = draft.ScopeKey;
       var gate = _hashGates[(int)(scopeKey.ComputeShardHash() & (HashStripeCount - 1))];
 
-      if (ct.IsCancellationRequested || !gate.Wait(0))
+      if (ct.IsCancellationRequested || _sink is AuditSinkDispatcher || !gate.Wait(0))
       {
-         return WriteChainedContendedAsync(gate, scopeKey, draft, startTimestamp, ct);
+         return WriteChainedContendedAsync(gate, scopeKey, draft, startTimestamp, activeOperation, ct);
       }
 
       Activity? activity = null;
@@ -405,13 +465,14 @@ public sealed class AuditRecorder : IAuditRecorder
          {
             writeTask.GetAwaiter().GetResult();
             _hashStore.SetHead(scopeKey, new AuditChainHead(stamped.ScopeSequence, stamped.Hash));
+            activeOperation?.IncrementChildCount();
             _metrics.RecordEvent(stamped.EventCode, stamped.Severity, _options.TimeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
             activity?.Dispose();
             gate.Release();
             return ValueTask.FromResult(stamped);
          }
 
-         return AwaitChainedWriteAsync(writeTask, gate, scopeKey, stamped, startTimestamp, _hashStore, _options.TimeProvider, _metrics, activity);
+         return AwaitChainedWriteAsync(writeTask, gate, scopeKey, stamped, startTimestamp, _hashStore, _options.TimeProvider, _metrics, activeOperation, activity);
       }
       catch
       {
@@ -430,12 +491,14 @@ public sealed class AuditRecorder : IAuditRecorder
          IAuditHashStateStore hashStore,
          TimeProvider timeProvider,
          AuditMetrics metrics,
+         AuditOperationScope? operation,
          Activity? act)
       {
          try
          {
             await pending.ConfigureAwait(false);
             hashStore.SetHead(key, new AuditChainHead(stampedRecord.ScopeSequence, stampedRecord.Hash));
+            operation?.IncrementChildCount();
             metrics.RecordEvent(stampedRecord.EventCode, stampedRecord.Severity, timeProvider.GetElapsedTime(ts).TotalMilliseconds);
             return stampedRecord;
          }
@@ -457,6 +520,7 @@ public sealed class AuditRecorder : IAuditRecorder
       AuditScopeKey scopeKey,
       AuditRecord draft,
       long startTimestamp,
+      AuditOperationScope? activeOperation,
       CancellationToken ct)
    {
       await gate.WaitAsync(ct).ConfigureAwait(false);
@@ -470,14 +534,38 @@ public sealed class AuditRecorder : IAuditRecorder
             ? AuditActivitySource.StartRecordActivity(stamped.EventCode, stamped.Severity, stamped.ScopeType, stamped.ScopeId)
             : null;
 
-         await _sink.WriteAsync(stamped, ct).ConfigureAwait(false);
-         _hashStore.SetHead(scopeKey, new AuditChainHead(stamped.ScopeSequence, stamped.Hash));
+         if (_sink is AuditSinkDispatcher dispatcher)
+         {
+            var (anyCommitted, error) = await dispatcher.WriteWithCommitTrackingAsync(stamped, ct).ConfigureAwait(false);
+
+            if (anyCommitted)
+            {
+               _hashStore.SetHead(scopeKey, new AuditChainHead(stamped.ScopeSequence, stamped.Hash));
+            }
+
+            if (error is not null)
+            {
+               _metrics.RecordSinkError("root");
+               ExceptionDispatchInfo.Throw(error);
+            }
+         }
+         else
+         {
+            await _sink.WriteAsync(stamped, ct).ConfigureAwait(false);
+            _hashStore.SetHead(scopeKey, new AuditChainHead(stamped.ScopeSequence, stamped.Hash));
+         }
+
+         activeOperation?.IncrementChildCount();
          _metrics.RecordEvent(stamped.EventCode, stamped.Severity, _options.TimeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
          return stamped;
       }
       catch
       {
-         _metrics.RecordSinkError("root");
+         if (_sink is not AuditSinkDispatcher)
+         {
+            _metrics.RecordSinkError("root");
+         }
+
          throw;
       }
       finally
@@ -512,9 +600,10 @@ public sealed class AuditRecorder : IAuditRecorder
    private ValueTask<AuditRecord?> WriteAndTrackNullableAsync(
       AuditRecord record,
       long startTimestamp,
+      AuditOperationScope? activeOperation,
       CancellationToken ct)
    {
-      var pending = WriteAndTrackAsync(record, startTimestamp, ct);
+      var pending = WriteAndTrackAsync(record, startTimestamp, activeOperation, ct);
 
       if (pending.IsCompletedSuccessfully)
       {
@@ -578,11 +667,6 @@ public sealed class AuditRecorder : IAuditRecorder
       if (enrichers is null)
       {
          return [];
-      }
-
-      if (enrichers is IAuditContextEnricher[] array)
-      {
-         return array.Length == 0 ? [] : [.. array];
       }
 
       var list = new List<IAuditContextEnricher>();

@@ -9,9 +9,28 @@
    </PropertyGroup>
 
    <ItemGroup>
+      <ProjectReference Include="..\..\Generators\Beskar.Audit.Generator\Beskar.Audit.Generator.csproj" ReferenceOutputAssembly="false" PrivateAssets="all" />
+   </ItemGroup>
+
+   <ItemGroup>
       <PackageReference Include="Beskar.Memory" />
       <PackageReference Include="Beskar.Memory.Code.EnumGenerator" PrivateAssets="analyzers;build;buildTransitive" />
       <PackageReference Include="Beskar.Memory.Code.TypeIdGenerator" PrivateAssets="analyzers;build;buildTransitive" />
    </ItemGroup>
+
+   <PropertyGroup>
+      <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);PackAnalyzer</TargetsForTfmSpecificContentInPackage>
+   </PropertyGroup>
+
+   <Target Name="PackAnalyzer" DependsOnTargets="ResolveProjectReferences">
+      <MSBuild Projects="..\..\Generators\Beskar.Audit.Generator\Beskar.Audit.Generator.csproj"
+               Targets="GetTargetPath"
+               Properties="Configuration=$(Configuration);TargetFramework=netstandard2.0">
+         <Output TaskParameter="TargetOutputs" ItemName="_AuditGeneratorTargetPath" />
+      </MSBuild>
+      <ItemGroup>
+         <TfmSpecificPackageFile Include="@(_AuditGeneratorTargetPath)" PackagePath="analyzers/dotnet/cs" />
+      </ItemGroup>
+   </Target>
 
 </Project>

@@ -70,34 +70,48 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
             var yielded = 0;
             var limit = query.Limit;
 
-            var sameTickRows = await filtered
-               .Where(e => e.OccurredAtUtcTicks == cursorTicks)
-               .ToListAsync(ct)
-               .ConfigureAwait(false);
+            var sameTickIdsQuery = ascending
+               ? filtered
+                  .Where(e => e.OccurredAtUtcTicks == cursorTicks)
+                  .OrderBy(e => e.Id)
+                  .Select(e => e.Id)
+               : filtered
+                  .Where(e => e.OccurredAtUtcTicks == cursorTicks)
+                  .OrderByDescending(e => e.Id)
+                  .Select(e => e.Id);
 
-            if (sameTickRows.Count > 1)
+            var sameTickIds = await sameTickIdsQuery.ToListAsync(ct).ConfigureAwait(false);
+            var selectedIds = SelectSameTickIdsAfterCursor(sameTickIds, cursorId, ascending, limit);
+
+            if (selectedIds.Count > 0)
             {
-               sameTickRows.Sort(ascending
-                  ? static (left, right) => left.Id.CompareTo(right.Id)
-                  : static (left, right) => right.Id.CompareTo(left.Id));
-            }
+               var selectedArray = selectedIds.ToArray();
+               var loadedRows = await filtered
+                  .Where(e => e.OccurredAtUtcTicks == cursorTicks && selectedArray.Contains(e.Id))
+                  .ToListAsync(ct)
+                  .ConfigureAwait(false);
 
-            for (var i = 0; i < sameTickRows.Count; i++)
-            {
-               var row = sameTickRows[i];
-               var idComparison = row.Id.CompareTo(cursorId);
+               var byId = new Dictionary<Guid, AuditEntryEntity>(loadedRows.Count);
 
-               if (ascending ? idComparison <= 0 : idComparison >= 0)
+               for (var i = 0; i < loadedRows.Count; i++)
                {
-                  continue;
+                  byId[loadedRows[i].Id] = loadedRows[i];
                }
 
-               yield return row.ToRecord();
-               yielded++;
-
-               if (limit > 0 && yielded >= limit)
+               for (var i = 0; i < selectedIds.Count; i++)
                {
-                  yield break;
+                  if (!byId.TryGetValue(selectedIds[i], out var row))
+                  {
+                     continue;
+                  }
+
+                  yield return row.ToRecord();
+                  yielded++;
+
+                  if (limit > 0 && yielded >= limit)
+                  {
+                     yield break;
+                  }
                }
             }
 
@@ -508,6 +522,27 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
             totalDeleted += await DeleteMatchingAsync(db, query, ct).ConfigureAwait(false);
          }
 
+         if (TryComputeCutoffTicks(now, policy.DefaultRetention, out var defaultCutoffTicks))
+         {
+            var definedBytes = new byte[allSeverities.Length];
+
+            for (var i = 0; i < allSeverities.Length; i++)
+            {
+               definedBytes[i] = (byte)allSeverities[i];
+            }
+
+            var undefinedSeverityQuery = ExcludeLegalHolds(
+               db.Set<AuditEntryEntity>().Where(e => !definedBytes.Contains(e.Severity) && e.OccurredAtUtcTicks < defaultCutoffTicks),
+               holds);
+
+            if (overriddenCategoriesLower.Length > 0)
+            {
+               undefinedSeverityQuery = undefinedSeverityQuery.Where(e => !overriddenCategoriesLower.Contains(e.Category.ToLower()));
+            }
+
+            totalDeleted += await DeleteMatchingAsync(db, undefinedSeverityQuery, ct).ConfigureAwait(false);
+         }
+
          return totalDeleted;
       }
       finally
@@ -519,7 +554,7 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
       }
    }
 
-   private async IAsyncEnumerable<AuditRecord> QueryChainOrderedAsync(
+   private async IAsyncEnumerable<EfCoreVerifiedRecord> QueryChainOrderedAsync(
       AuditScopeKey scope,
       long minSequenceExclusive,
       [EnumeratorCancellation] CancellationToken ct = default)
@@ -543,7 +578,8 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
 
          await foreach (var row in query.AsAsyncEnumerable().WithCancellation(ct).ConfigureAwait(false))
          {
-            yield return row.ToRecord();
+            var isInvalidSeverity = !((AuditSeverity)row.Severity).IsFastDefined();
+            yield return new EfCoreVerifiedRecord(row.ToRecord(), isInvalidSeverity);
          }
       }
       finally
@@ -555,21 +591,71 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
       }
    }
 
+   private static List<Guid> SelectSameTickIdsAfterCursor(
+      List<Guid> orderedIds,
+      Guid cursorId,
+      bool ascending,
+      int limit)
+   {
+      var selected = new List<Guid>();
+
+      if (orderedIds.Count == 0)
+      {
+         return selected;
+      }
+
+      var cursorIndex = orderedIds.IndexOf(cursorId);
+
+      if (cursorIndex >= 0)
+      {
+         for (var i = cursorIndex + 1; i < orderedIds.Count; i++)
+         {
+            selected.Add(orderedIds[i]);
+
+            if (limit > 0 && selected.Count >= limit)
+            {
+               break;
+            }
+         }
+
+         return selected;
+      }
+
+      for (var i = 0; i < orderedIds.Count; i++)
+      {
+         var comparison = orderedIds[i].CompareTo(cursorId);
+
+         if (ascending ? comparison <= 0 : comparison >= 0)
+         {
+            continue;
+         }
+
+         selected.Add(orderedIds[i]);
+
+         if (limit > 0 && selected.Count >= limit)
+         {
+            break;
+         }
+      }
+
+      return selected;
+   }
+
    private static IQueryable<AuditEntryEntity> FilterByScope(
       IQueryable<AuditEntryEntity> query,
       AuditScopeKey scope)
    {
       if (scope.IsGlobal)
       {
-         return query.Where(e => e.ScopeId == null);
+         return query.Where(e => e.ScopeId == null || e.ScopeId.Trim() == string.Empty);
       }
 
-      var scopeId = scope.ScopeId;
+      var scopeId = scope.ScopeId!;
       var scopeType = scope.ScopeType;
 
       return string.IsNullOrEmpty(scopeType)
-         ? query.Where(e => e.ScopeType == null && e.ScopeId == scopeId)
-         : query.Where(e => e.ScopeType == scopeType && e.ScopeId == scopeId);
+         ? query.Where(e => (e.ScopeType == null || e.ScopeType.Trim() == string.Empty) && e.ScopeId != null && e.ScopeId.Trim() == scopeId)
+         : query.Where(e => e.ScopeType != null && e.ScopeType.Trim() == scopeType && e.ScopeId != null && e.ScopeId.Trim() == scopeId);
    }
 
    private static IQueryable<AuditEntryEntity> BuildQuery(TContext db, AuditQuery query)
@@ -660,18 +746,18 @@ public sealed class EfCoreAuditReader<TContext> : IAuditReader, IAuditPurgeable,
 
          if (hold.IsGlobal)
          {
-            query = query.Where(e => e.ScopeId != null);
+            query = query.Where(e => e.ScopeId != null && e.ScopeId.Trim() != string.Empty);
          }
          else if (string.IsNullOrEmpty(hold.ScopeType))
          {
-            var holdId = hold.ScopeId;
-            query = query.Where(e => !(e.ScopeType == null && e.ScopeId == holdId));
+            var holdId = hold.ScopeId!;
+            query = query.Where(e => !((e.ScopeType == null || e.ScopeType.Trim() == string.Empty) && e.ScopeId != null && e.ScopeId.Trim() == holdId));
          }
          else
          {
             var holdType = hold.ScopeType;
-            var holdId = hold.ScopeId;
-            query = query.Where(e => !(e.ScopeType == holdType && e.ScopeId == holdId));
+            var holdId = hold.ScopeId!;
+            query = query.Where(e => !(e.ScopeType != null && e.ScopeType.Trim() == holdType && e.ScopeId != null && e.ScopeId.Trim() == holdId));
          }
       }
 

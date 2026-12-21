@@ -128,8 +128,8 @@ public sealed class RecorderExtensionsAndCodegenTests
 
       var extSource = compiled.RunResult.GeneratedSources["Beskar.Audit.RecorderExtensions.g.cs"];
 
-      await Assert.That(extSource).Contains("public readonly struct TenantAuditScope_TenantKey");
-      await Assert.That(extSource).Contains("public readonly struct TenantAuditScope_TenantKey_2");
+      await Assert.That(extSource).Contains("internal readonly struct TenantAuditScope_TenantKey");
+      await Assert.That(extSource).Contains("internal readonly struct TenantAuditScope_TenantKey_2");
 
       var facade1Type = compiled.GetRequiredType("Beskar.Audit.Generated.TenantAuditScope_TenantKey");
       var facade2Type = compiled.GetRequiredType("Beskar.Audit.Generated.TenantAuditScope_TenantKey_2");
