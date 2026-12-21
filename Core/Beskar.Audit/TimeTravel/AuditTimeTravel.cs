@@ -56,6 +56,11 @@ public static class AuditTimeTravel
 
       await foreach (var record in reader.QueryAsync(query, ct).ConfigureAwait(false))
       {
+         if (!record.ScopeKey.Equals(scope))
+         {
+            continue;
+         }
+
          if (ApplyRecordToState(record, state, protector, ref isDeleted, ref deletedAtUtc))
          {
             appliedCount++;
@@ -157,6 +162,11 @@ public static class AuditTimeTravel
 
       await foreach (var record in reader.QueryAsync(query, ct).ConfigureAwait(false))
       {
+         if (!record.ScopeKey.Equals(scope))
+         {
+            continue;
+         }
+
          if (record.PayloadUtf8.IsEmpty)
          {
             continue;
@@ -267,6 +277,11 @@ public static class AuditTimeTravel
 
       await foreach (var record in reader.QueryAsync(query, ct).ConfigureAwait(false))
       {
+         if (!record.ScopeKey.Equals(scope))
+         {
+            continue;
+         }
+
          if (fromSnapshot is null && record.OccurredAtUtc > fromUtc)
          {
             fromSnapshot = new AuditStateSnapshot(
@@ -414,9 +429,8 @@ public static class AuditTimeTravel
             {
                isDeleted = false;
                deletedAtUtc = null;
+               return true;
             }
-
-            return anyApplied;
          }
 
          if (isDeleteEvent)
@@ -463,7 +477,7 @@ public static class AuditTimeTravel
       {
          var raw = element.GetRawText();
 
-         if (!raw.Contains(EncryptedPrefix, StringComparison.Ordinal))
+         if (!raw.Contains(EncryptedPrefix, StringComparison.Ordinal) && raw.IndexOf('\\') < 0)
          {
             return new AuditFieldValue(raw, element.ValueKind);
          }

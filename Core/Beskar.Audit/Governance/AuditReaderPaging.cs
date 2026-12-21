@@ -38,7 +38,7 @@ public static class AuditReaderPaging
          OperationId = query.OperationId,
          SearchText = query.SearchText,
          SortDirection = query.SortDirection,
-         Offset = query.Cursor.HasValue ? 0 : query.Offset,
+         Offset = query.Cursor.HasValue ? 0 : Math.Max(0, query.Offset),
          Cursor = query.Cursor,
          Limit = probeLimit
       };

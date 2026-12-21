@@ -9,9 +9,8 @@
    </PropertyGroup>
 
    <ItemGroup>
-      <ProjectReference Include="..\Beskar.Audit.Contracts\Beskar.Audit.Contracts.csproj" />
+      <ProjectReference Include="..\Beskar.Audit.Contracts\Beskar.Audit.Contracts.csproj" PrivateAssets="none" />
       <ProjectReference Include="..\Beskar.Audit.Sinks\Beskar.Audit.Sinks.csproj" />
-      <ProjectReference Include="..\..\Generators\Beskar.Audit.Generator\Beskar.Audit.Generator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
    </ItemGroup>
 
    <ItemGroup>
@@ -21,15 +20,5 @@
    <ItemGroup>
       <InternalsVisibleTo Include="Beskar.Audit.Tests" />
    </ItemGroup>
-
-   <PropertyGroup>
-      <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);PackAnalyzer</TargetsForTfmSpecificContentInPackage>
-   </PropertyGroup>
-
-   <Target Name="PackAnalyzer">
-      <ItemGroup>
-         <TfmSpecificPackageFile Include="..\..\Generators\Beskar.Audit.Generator\bin\$(Configuration)\netstandard2.0\Beskar.Audit.Generator.dll" PackagePath="analyzers/dotnet/cs" />
-      </ItemGroup>
-   </Target>
 
 </Project>

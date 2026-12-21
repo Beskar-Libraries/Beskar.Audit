@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Beskar.Audit.Contracts.Interfaces;
 using Beskar.Audit.Contracts.Models;
 using Beskar.Audit.Contracts.Primitives;
@@ -38,7 +39,12 @@ public sealed class ScopedAuditReader : IAuditReader
    {
       ArgumentNullException.ThrowIfNull(query);
 
-      return _inner.QueryAsync(query.CloneWithScope(Scope.ScopeType, Scope.ScopeId!), ct);
+      if (Scope.ScopeType is not null)
+      {
+         return _inner.QueryAsync(query.CloneWithScope(Scope.ScopeType, Scope.ScopeId!), ct);
+      }
+
+      return QueryUntypedScopeAsync(query, ct);
    }
 
    /// <inheritdoc />
@@ -46,7 +52,12 @@ public sealed class ScopedAuditReader : IAuditReader
    {
       ArgumentNullException.ThrowIfNull(query);
 
-      return _inner.QueryPageAsync(query.CloneWithScope(Scope.ScopeType, Scope.ScopeId!), ct);
+      if (Scope.ScopeType is not null)
+      {
+         return _inner.QueryPageAsync(query.CloneWithScope(Scope.ScopeType, Scope.ScopeId!), ct);
+      }
+
+      return AuditReaderPaging.QueryPageCoreAsync(this, query, ct);
    }
 
    /// <inheritdoc />
@@ -54,10 +65,101 @@ public sealed class ScopedAuditReader : IAuditReader
    {
       ArgumentNullException.ThrowIfNull(query);
 
-      return _inner.CountAsync(query.CloneWithScope(Scope.ScopeType, Scope.ScopeId!), ct);
+      if (Scope.ScopeType is not null)
+      {
+         return _inner.CountAsync(query.CloneWithScope(Scope.ScopeType, Scope.ScopeId!), ct);
+      }
+
+      return CountUntypedScopeAsync(query, ct);
    }
 
    /// <inheritdoc />
    public ValueTask<AuditChainVerificationResult> VerifyChainAsync(AuditScopeKey scope, CancellationToken ct = default)
       => _inner.VerifyChainAsync(Scope, ct);
+
+   private async IAsyncEnumerable<AuditRecord> QueryUntypedScopeAsync(
+      AuditQuery query,
+      [EnumeratorCancellation] CancellationToken ct)
+   {
+      var scopedQuery = new AuditQuery
+      {
+         ScopeType = null,
+         ScopeId = Scope.ScopeId!,
+         ActorId = query.ActorId,
+         TargetId = query.TargetId,
+         SubjectId = query.SubjectId,
+         Category = query.Category,
+         OperationId = query.OperationId,
+         EventCodes = query.EventCodes,
+         MinSeverity = query.MinSeverity,
+         FromUtc = query.FromUtc,
+         ToUtc = query.ToUtc,
+         SearchText = query.SearchText,
+         SortDirection = query.SortDirection,
+         Cursor = query.Cursor,
+         Offset = 0,
+         Limit = 0
+      };
+
+      var skip = query.Cursor.HasValue ? 0 : Math.Max(0, query.Offset);
+      var limit = query.Limit;
+      var matchedIndex = 0;
+      var yielded = 0;
+
+      await foreach (var record in _inner.QueryAsync(scopedQuery, ct).ConfigureAwait(false))
+      {
+         if (!record.ScopeKey.Equals(Scope))
+         {
+            continue;
+         }
+
+         if (matchedIndex++ < skip)
+         {
+            continue;
+         }
+
+         yield return record;
+         yielded++;
+
+         if (limit > 0 && yielded >= limit)
+         {
+            yield break;
+         }
+      }
+   }
+
+   private async ValueTask<long> CountUntypedScopeAsync(AuditQuery query, CancellationToken ct)
+   {
+      var scopedQuery = new AuditQuery
+      {
+         ScopeType = null,
+         ScopeId = Scope.ScopeId!,
+         ActorId = query.ActorId,
+         TargetId = query.TargetId,
+         SubjectId = query.SubjectId,
+         Category = query.Category,
+         OperationId = query.OperationId,
+         EventCodes = query.EventCodes,
+         MinSeverity = query.MinSeverity,
+         FromUtc = query.FromUtc,
+         ToUtc = query.ToUtc,
+         SearchText = query.SearchText,
+         SortDirection = query.SortDirection,
+         Cursor = query.Cursor,
+         Offset = 0,
+         Limit = 0
+      };
+
+      long total = 0;
+
+      await foreach (var record in _inner.QueryAsync(scopedQuery, ct).ConfigureAwait(false))
+      {
+         if (record.ScopeKey.Equals(Scope))
+         {
+            total++;
+         }
+      }
+
+      return total;
+   }
 }

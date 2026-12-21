@@ -7,4 +7,6 @@ internal sealed class AuditRuleWindowBucket
    public Queue<DateTimeOffset> Timestamps { get; } = new();
 
    public DateTimeOffset CooldownUntilUtc { get; set; } = DateTimeOffset.MinValue;
+
+   public bool IsEvicted { get; set; }
 }

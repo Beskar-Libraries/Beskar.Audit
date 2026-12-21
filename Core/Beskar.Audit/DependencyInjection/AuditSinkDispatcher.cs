@@ -10,22 +10,49 @@ internal sealed class AuditSinkDispatcher(IAuditSink[] sinks) : IAuditSink, IAud
 
    public async ValueTask WriteAsync(AuditRecord record, CancellationToken ct = default)
    {
+      var (_, error) = await WriteWithCommitTrackingAsync(record, ct).ConfigureAwait(false);
+
+      if (error is not null)
+      {
+         ExceptionDispatchInfo.Throw(error);
+      }
+   }
+
+   internal async ValueTask<(bool AnyCommitted, Exception? Error)> WriteWithCommitTrackingAsync(
+      AuditRecord record,
+      CancellationToken ct = default)
+   {
       List<Exception>? errors = null;
+      var anyCommitted = false;
 
       for (var i = 0; i < _sinks.Length; i++)
       {
          try
          {
             await _sinks[i].WriteAsync(record, ct).ConfigureAwait(false);
+            anyCommitted = true;
          }
          catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
          {
             errors ??= [];
             errors.Add(ex);
          }
+         catch (OperationCanceledException ex)
+         {
+            return (anyCommitted, ex);
+         }
       }
 
-      ThrowIfErrors(errors);
+      if (errors is null || errors.Count == 0)
+      {
+         return (anyCommitted, null);
+      }
+
+      var combined = errors.Count == 1
+         ? errors[0]
+         : new AggregateException("One or more audit sinks failed.", errors);
+
+      return (anyCommitted, combined);
    }
 
    public async ValueTask WriteBatchAsync(IReadOnlyList<AuditRecord> records, CancellationToken ct = default)

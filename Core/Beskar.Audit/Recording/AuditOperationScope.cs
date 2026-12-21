@@ -205,10 +205,18 @@ public sealed class AuditOperationScope : IAuditOperationScope
          Volatile.Write(ref _completionTask, tcs.Task);
       }
 
+      var operationTraceId = _activity?.TraceId.ToString();
+
+      if (_activity is not null)
+      {
+         _activity.SetTag("audit.operation.status", finalStatus.ToFastString());
+         _activity.Dispose();
+      }
+
       UnwindCompletedOperations();
       _ambientGuard.Dispose();
 
-      _ = ExecuteCompletionAsync(tcs, duration, childCount, finalStatus, failureReason, detailsSnapshot, ct);
+      _ = ExecuteCompletionAsync(tcs, duration, childCount, finalStatus, failureReason, detailsSnapshot, operationTraceId, ct);
       return new ValueTask<AuditOperationSummary>(tcs.Task);
    }
 
@@ -244,6 +252,7 @@ public sealed class AuditOperationScope : IAuditOperationScope
       AuditOperationStatus finalStatus,
       string? failureReason,
       KeyValuePair<string, string?>[] detailsSnapshot,
+      string? operationTraceId,
       CancellationToken ct)
    {
       try
@@ -254,6 +263,7 @@ public sealed class AuditOperationScope : IAuditOperationScope
             finalStatus,
             failureReason,
             detailsSnapshot,
+            operationTraceId,
             ct).ConfigureAwait(false);
 
          tcs.TrySetResult(summary);
@@ -274,6 +284,7 @@ public sealed class AuditOperationScope : IAuditOperationScope
       AuditOperationStatus finalStatus,
       string? failureReason,
       KeyValuePair<string, string?>[] detailsSnapshot,
+      string? operationTraceId,
       CancellationToken ct)
    {
       var summary = new AuditOperationSummary(
@@ -288,10 +299,14 @@ public sealed class AuditOperationScope : IAuditOperationScope
          duration,
          failureReason);
 
+      var previousOperation = ActiveOperation.Value;
+      ActiveOperation.Value = null;
+
       try
       {
          using (AuditAmbientContext.Push(
             actorId: _actorId,
+            traceId: operationTraceId,
             correlationId: OperationId.Value.ToString("N", CultureInfo.InvariantCulture),
             operationId: OperationId))
          {
@@ -310,45 +325,58 @@ public sealed class AuditOperationScope : IAuditOperationScope
             var durationMs = Math.Round(duration.TotalMilliseconds, 3);
             var message = BuildSummaryMessage(finalStatus, durationMs, childCount, failureReason);
 
-            SummaryRecord = await _recorder.RecordRawAsync(
-               eventCode: OperationName + suffix,
-               scopeType: Scope.ScopeType,
-               scopeId: Scope.ScopeId,
-               actorId: _actorId,
-               targetId: _targetId,
-               fields: (ref AuditExtraFieldsWriter writer) =>
+            AuditExtraFieldsAction fields = (ref AuditExtraFieldsWriter writer) =>
+            {
+               writer.Add("operationId", OperationId.Value);
+               writer.Add("operationName", OperationName);
+               writer.Add("status", statusText);
+               writer.Add("durationMs", durationMs);
+               writer.Add("childEventCount", childCount);
+
+               if (ParentOperationId.HasValue)
                {
-                  writer.Add("operationId", OperationId.Value);
-                  writer.Add("operationName", OperationName);
-                  writer.Add("status", statusText);
-                  writer.Add("durationMs", durationMs);
-                  writer.Add("childEventCount", childCount);
+                  writer.Add("parentOperationId", ParentOperationId.Value.Value);
+               }
 
-                  if (ParentOperationId.HasValue)
-                  {
-                     writer.Add("parentOperationId", ParentOperationId.Value.Value);
-                  }
+               if (failureReason is not null)
+               {
+                  writer.Add("error", failureReason);
+               }
 
-                  if (failureReason is not null)
-                  {
-                     writer.Add("error", failureReason);
-                  }
+               for (var i = 0; i < detailsSnapshot.Length; i++)
+               {
+                  writer.Add("detail_" + detailsSnapshot[i].Key, detailsSnapshot[i].Value);
+               }
+            };
 
-                  for (var i = 0; i < detailsSnapshot.Length; i++)
-                  {
-                     writer.Add("detail_" + detailsSnapshot[i].Key, detailsSnapshot[i].Value);
-                  }
-               },
-               message: message,
-               severity: finalSeverity,
-               category: _category,
-               ct: ct).ConfigureAwait(false);
+            SummaryRecord = _recorder is AuditRecorder concreteRecorder
+               ? await concreteRecorder.RecordOperationSummaryAsync(
+                  eventCode: OperationName + suffix,
+                  scopeType: Scope.ScopeType,
+                  scopeId: Scope.ScopeId,
+                  actorId: _actorId,
+                  targetId: _targetId,
+                  fields: fields,
+                  message: message,
+                  severity: finalSeverity,
+                  category: _category,
+                  ct: ct).ConfigureAwait(false)
+               : await _recorder.RecordRawAsync(
+                  eventCode: OperationName + suffix,
+                  scopeType: Scope.ScopeType,
+                  scopeId: Scope.ScopeId,
+                  actorId: _actorId,
+                  targetId: _targetId,
+                  fields: fields,
+                  message: message,
+                  severity: finalSeverity,
+                  category: _category,
+                  ct: ct).ConfigureAwait(false);
          }
       }
       finally
       {
-         _activity?.SetTag("audit.operation.status", finalStatus.ToFastString());
-         _activity?.Dispose();
+         ActiveOperation.Value = previousOperation;
       }
 
       return summary;

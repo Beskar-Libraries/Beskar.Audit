@@ -19,25 +19,9 @@ internal sealed class AuditLiveSubscription(
          return false;
       }
 
-      if (scopeFilter.HasValue)
+      if (scopeFilter.HasValue && !record.ScopeKey.Equals(scopeFilter.Value))
       {
-         var filter = scopeFilter.Value;
-
-         if (filter.IsGlobal)
-         {
-            return record.ScopeKey.IsGlobal;
-         }
-
-         if (!string.Equals(record.ScopeId, filter.ScopeId, StringComparison.Ordinal))
-         {
-            return false;
-         }
-
-         if (!string.IsNullOrEmpty(filter.ScopeType)
-            && !string.Equals(record.ScopeType, filter.ScopeType, StringComparison.OrdinalIgnoreCase))
-         {
-            return false;
-         }
+         return false;
       }
 
       return true;

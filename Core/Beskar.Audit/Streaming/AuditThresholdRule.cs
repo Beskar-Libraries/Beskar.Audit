@@ -139,86 +139,105 @@ public sealed class AuditThresholdRule : IAuditAnomalyRule
          return null;
       }
 
-      if (!_buckets.TryGetValue(groupKey, out var bucket))
+      while (true)
       {
-         if (_buckets.Count >= MaxTrackedBuckets)
+         if (!_buckets.TryGetValue(groupKey, out var bucket))
          {
-            PruneBuckets(nowUtc);
+            if (_buckets.Count >= MaxTrackedBuckets)
+            {
+               PruneBuckets(nowUtc);
+            }
+
+            bucket = _buckets.GetOrAdd(groupKey, static _ => new AuditRuleWindowBucket());
          }
 
-         bucket = _buckets.GetOrAdd(groupKey, static _ => new AuditRuleWindowBucket());
-      }
-
-      using (bucket.Gate.EnterScope())
-      {
-         if (nowUtc < bucket.CooldownUntilUtc)
+         using (bucket.Gate.EnterScope())
          {
-            return null;
+            if (bucket.IsEvicted)
+            {
+               _buckets.TryRemove(new KeyValuePair<string, AuditRuleWindowBucket>(groupKey, bucket));
+               continue;
+            }
+
+            if (nowUtc < bucket.CooldownUntilUtc)
+            {
+               return null;
+            }
+
+            var cutoff = SubtractClamped(nowUtc, Window);
+
+            while (bucket.Timestamps.Count > 0 && bucket.Timestamps.Peek() < cutoff)
+            {
+               bucket.Timestamps.Dequeue();
+            }
+
+            bucket.Timestamps.Enqueue(nowUtc);
+
+            if (bucket.Timestamps.Count < Threshold)
+            {
+               return null;
+            }
+
+            var matchCount = bucket.Timestamps.Count;
+            bucket.CooldownUntilUtc = AddClamped(nowUtc, Cooldown);
+            bucket.Timestamps.Clear();
+
+            var summary = string.Create(
+               CultureInfo.InvariantCulture,
+               $"Rule '{Name}' triggered: {matchCount} matching event(s) within {Window.TotalSeconds:0.#}s for key '{groupKey}' (last: {record.EventCode}).");
+
+            var alertTimestamp = nowUtc < DateTimeOffset.UnixEpoch ? DateTimeOffset.UnixEpoch : nowUtc;
+
+            return new AuditAlert(
+               AuditAlertId.NewId(alertTimestamp),
+               RuleId,
+               Name,
+               AlertSeverity,
+               nowUtc,
+               record.ScopeKey,
+               record.ActorId,
+               groupKey,
+               matchCount,
+               Window,
+               record,
+               summary);
          }
-
-         var cutoff = nowUtc - Window;
-
-         while (bucket.Timestamps.Count > 0 && bucket.Timestamps.Peek() < cutoff)
-         {
-            bucket.Timestamps.Dequeue();
-         }
-
-         bucket.Timestamps.Enqueue(nowUtc);
-
-         if (bucket.Timestamps.Count < Threshold)
-         {
-            return null;
-         }
-
-         var matchCount = bucket.Timestamps.Count;
-         bucket.CooldownUntilUtc = nowUtc + Cooldown;
-         bucket.Timestamps.Clear();
-
-         var summary = string.Create(
-            CultureInfo.InvariantCulture,
-            $"Rule '{Name}' triggered: {matchCount} matching event(s) within {Window.TotalSeconds:0.#}s for key '{groupKey}' (last: {record.EventCode}).");
-
-         return new AuditAlert(
-            AuditAlertId.NewId(nowUtc),
-            RuleId,
-            Name,
-            AlertSeverity,
-            nowUtc,
-            record.ScopeKey,
-            record.ActorId,
-            groupKey,
-            matchCount,
-            Window,
-            record,
-            summary);
       }
    }
 
    private void PruneBuckets(DateTimeOffset nowUtc)
    {
-      var cutoff = nowUtc - Window;
+      var cutoff = SubtractClamped(nowUtc, Window);
 
       foreach (var entry in _buckets)
       {
          var bucket = entry.Value;
-         var canRemove = false;
+         var evicted = false;
 
          using (bucket.Gate.EnterScope())
          {
-            if (nowUtc >= bucket.CooldownUntilUtc)
+            if (bucket.IsEvicted)
+            {
+               evicted = true;
+            }
+            else if (nowUtc >= bucket.CooldownUntilUtc)
             {
                while (bucket.Timestamps.Count > 0 && bucket.Timestamps.Peek() < cutoff)
                {
                   bucket.Timestamps.Dequeue();
                }
 
-               canRemove = bucket.Timestamps.Count == 0;
+               if (bucket.Timestamps.Count == 0)
+               {
+                  bucket.IsEvicted = true;
+                  evicted = true;
+               }
             }
          }
 
-         if (canRemove)
+         if (evicted)
          {
-            _buckets.TryRemove(entry.Key, out _);
+            _buckets.TryRemove(entry);
          }
       }
 
@@ -233,13 +252,28 @@ public sealed class AuditThresholdRule : IAuditAnomalyRule
                break;
             }
 
-            if (_buckets.TryRemove(entry.Key, out _))
+            using (entry.Value.Gate.EnterScope())
+            {
+               entry.Value.IsEvicted = true;
+            }
+
+            if (_buckets.TryRemove(entry))
             {
                targetRemovals--;
             }
          }
       }
    }
+
+   private static DateTimeOffset SubtractClamped(DateTimeOffset timestamp, TimeSpan delta)
+      => timestamp.UtcTicks - delta.Ticks <= DateTimeOffset.MinValue.UtcTicks
+         ? DateTimeOffset.MinValue
+         : timestamp - delta;
+
+   private static DateTimeOffset AddClamped(DateTimeOffset timestamp, TimeSpan delta)
+      => timestamp.UtcTicks >= DateTimeOffset.MaxValue.UtcTicks - delta.Ticks
+         ? DateTimeOffset.MaxValue
+         : timestamp + delta;
 
    private static string? BuildGroupKey(AuditRecord record, AuditRuleGroupBy groupBy)
       => groupBy switch
