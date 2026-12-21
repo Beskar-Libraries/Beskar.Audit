@@ -296,6 +296,255 @@ internal sealed class AuditEventRenderer(SourceProductionContext context) : Code
       writer.WriteLine("=> FormatMessage(culture?.Name, redactor, isPersistedRead, revealPersonalData);");
       writer.DownIndent();
       writer.WriteLine();
+
+      var nonStringProtected = AuditCodeFormattingHelper.GetNonStringProtectedTemplateProperties(Spec, merged);
+
+      if (nonStringProtected.Count > 0)
+      {
+         WriteFormatPersisted(ref writer, merged, fallbackTemplate, nonStringProtected);
+      }
+   }
+
+   private void WriteFormatPersisted(
+      ref CodeTextWriter writer,
+      List<(string Language, string Template)> merged,
+      string fallbackTemplate,
+      List<AuditPropertySpec> nonStringProtected)
+   {
+      writer.WriteLine("internal static string? __FormatPersisted(");
+      writer.UpIndent();
+      writer.WriteLine("global::System.ReadOnlySpan<byte> utf8Json,");
+      writer.WriteLine("string? language,");
+      writer.WriteLine("global::Beskar.Audit.Contracts.Interfaces.IAuditRedactor redactor,");
+      writer.WriteLine("global::Beskar.Audit.Contracts.Interfaces.IAuditPersonalDataProtector? protector)");
+      writer.DownIndent();
+      writer.OpenBody();
+
+      writer.WriteLine("if (!TryReadPayloadJson(utf8Json, out var __ev, protector))");
+      writer.OpenBody();
+      writer.WriteLine("return null;");
+      writer.CloseBody();
+      writer.WriteLine();
+
+      var overrides = new Dictionary<string, string>(StringComparer.Ordinal);
+
+      for (var i = 0; i < nonStringProtected.Count; i++)
+      {
+         var suffix = i.ToString(CultureInfo.InvariantCulture);
+         writer.WriteLineInterpolated($"string? __raw_{suffix} = null;");
+         overrides[nonStringProtected[i].Name] = $"__fmt_{suffix}";
+      }
+
+      writer.WriteLine();
+      writer.WriteLine("try");
+      writer.OpenBody();
+      writer.WriteLine("var __r = new global::System.Text.Json.Utf8JsonReader(utf8Json);");
+      writer.WriteLine();
+      writer.WriteLine("if (__r.Read() && __r.TokenType == global::System.Text.Json.JsonTokenType.StartObject)");
+      writer.OpenBody();
+      writer.WriteLine("while (__r.Read())");
+      writer.OpenBody();
+      writer.WriteLine("if (__r.TokenType == global::System.Text.Json.JsonTokenType.EndObject) break;");
+      writer.WriteLine("if (__r.TokenType != global::System.Text.Json.JsonTokenType.PropertyName) continue;");
+      writer.WriteLine("var __k = __r.GetString() ?? string.Empty;");
+      writer.WriteLine("if (!__r.Read()) break;");
+      writer.WriteLine();
+
+      var primaryJsonNames = new HashSet<string>(StringComparer.Ordinal);
+
+      for (var i = 0; i < nonStringProtected.Count; i++)
+      {
+         primaryJsonNames.Add(nonStringProtected[i].JsonName.ToLowerInvariant());
+      }
+
+      var emittedCases = new HashSet<string>(StringComparer.Ordinal);
+
+      writer.WriteLine("switch (__k.ToLowerInvariant())");
+      writer.OpenBody();
+
+      for (var i = 0; i < nonStringProtected.Count; i++)
+      {
+         var p = nonStringProtected[i];
+         var suffix = i.ToString(CultureInfo.InvariantCulture);
+         var jsonLower = p.JsonName.ToLowerInvariant();
+         var clrLower = p.Name.ToLowerInvariant();
+         var emitPrimary = emittedCases.Add(jsonLower);
+         var emitClr = !string.Equals(jsonLower, clrLower, StringComparison.Ordinal)
+            && !primaryJsonNames.Contains(clrLower)
+            && emittedCases.Add(clrLower);
+
+         if (!emitPrimary && !emitClr)
+         {
+            continue;
+         }
+
+         if (emitPrimary)
+         {
+            writer.WriteLineInterpolated($"case {AuditCodeFormattingHelper.FormatLiteral(jsonLower)}:");
+         }
+
+         if (emitClr)
+         {
+            writer.WriteLineInterpolated($"case {AuditCodeFormattingHelper.FormatLiteral(clrLower)}:");
+         }
+
+         writer.UpIndent();
+         writer.WriteLineInterpolated($"if (__r.TokenType == global::System.Text.Json.JsonTokenType.String) __raw_{suffix} = __r.GetString();");
+         writer.WriteLine("else if (__r.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) __r.Skip();");
+         writer.WriteLine("break;");
+         writer.DownIndent();
+      }
+
+      writer.WriteLine("default:");
+      writer.UpIndent();
+      writer.WriteLine("if (__r.TokenType is global::System.Text.Json.JsonTokenType.StartObject or global::System.Text.Json.JsonTokenType.StartArray) __r.Skip();");
+      writer.WriteLine("break;");
+      writer.DownIndent();
+
+      writer.CloseBody();
+      writer.CloseBody();
+      writer.CloseBody();
+      writer.CloseBody();
+      writer.WriteLine("catch (global::System.Text.Json.JsonException)");
+      writer.OpenBody();
+      writer.CloseBody();
+      writer.WriteLine();
+
+      var parseCounter = 0;
+
+      for (var i = 0; i < nonStringProtected.Count; i++)
+      {
+         var p = nonStringProtected[i];
+         var suffix = i.ToString(CultureInfo.InvariantCulture);
+
+         if (p.IsPersonalData)
+         {
+            var aadLiteral = AuditCodeFormattingHelper.FormatLiteral(p.JsonName);
+            var parsedExpr = AuditCodeFormattingHelper.EmitToInvariantString($"__parsed_{suffix}", p.TypeKind);
+
+            writer.WriteLineInterpolated($"string __fmt_{suffix};");
+            writer.WriteLine("if (protector is null)");
+            writer.OpenBody();
+            writer.WriteLineInterpolated($"__fmt_{suffix} = \"[PERSONAL_DATA]\";");
+            writer.CloseBody();
+            writer.WriteLineInterpolated($"else if (__raw_{suffix} is null)");
+            writer.OpenBody();
+            writer.WriteLineInterpolated($"__fmt_{suffix} = string.Empty;");
+            writer.CloseBody();
+            writer.WriteLine("else");
+            writer.OpenBody();
+            writer.WriteLineInterpolated($"var __unp_{suffix} = protector.Unprotect({aadLiteral}, __raw_{suffix});");
+            writer.WriteLineInterpolated($"if (__unp_{suffix} is null)");
+            writer.OpenBody();
+            writer.WriteLineInterpolated($"__fmt_{suffix} = \"[ERASED]\";");
+            writer.CloseBody();
+            writer.WriteLine("else");
+            writer.OpenBody();
+            writer.WriteLineInterpolated($"{p.TypeFqn} __parsed_{suffix} = default!;");
+            writer.WriteLineInterpolated($"var __ok_{suffix} = false;");
+            AuditJsonEmissionHelper.WriteParsePersonalDataString(
+               ref writer,
+               $"__unp_{suffix}",
+               $"__parsed_{suffix}",
+               p.TypeKind,
+               ref parseCounter,
+               $"__ok_{suffix}");
+            writer.WriteLineInterpolated($"__fmt_{suffix} = __ok_{suffix} ? ({parsedExpr} ?? string.Empty) : __unp_{suffix};");
+            writer.CloseBody();
+            writer.CloseBody();
+            writer.WriteLine();
+         }
+         else
+         {
+            writer.WriteLineInterpolated($"var __fmt_{suffix} = __raw_{suffix} ?? string.Empty;");
+         }
+      }
+
+      var templateExprs = new string[merged.Count];
+      var needsPersistedFlag = false;
+      var needsRevealFlag = false;
+
+      for (var i = 0; i < merged.Count; i++)
+      {
+         var expr = AuditCodeFormattingHelper.BuildTemplateExpression(
+            merged[i].Template,
+            Spec.Properties,
+            localizedMode: true,
+            instancePrefix: "__ev.",
+            persistedOverrideExpressions: overrides);
+
+         templateExprs[i] = expr;
+
+         if (expr.Contains("isPersistedRead"))
+         {
+            needsPersistedFlag = true;
+         }
+
+         if (expr.Contains("revealPersonalData"))
+         {
+            needsRevealFlag = true;
+         }
+      }
+
+      var fallbackExpr = AuditCodeFormattingHelper.BuildTemplateExpression(
+         fallbackTemplate,
+         Spec.Properties,
+         localizedMode: true,
+         instancePrefix: "__ev.",
+         persistedOverrideExpressions: overrides);
+
+      if (fallbackExpr.Contains("isPersistedRead"))
+      {
+         needsPersistedFlag = true;
+      }
+
+      if (fallbackExpr.Contains("revealPersonalData"))
+      {
+         needsRevealFlag = true;
+      }
+
+      if (needsPersistedFlag)
+      {
+         writer.WriteLine("const bool isPersistedRead = true;");
+      }
+
+      if (needsRevealFlag)
+      {
+         writer.WriteLine("var revealPersonalData = protector is not null;");
+      }
+
+      if (needsPersistedFlag || needsRevealFlag)
+      {
+         writer.WriteLine();
+      }
+
+      writer.WriteLine("var __lang = string.IsNullOrWhiteSpace(language) ? string.Empty : language.Trim().Replace('_', '-').ToLowerInvariant();");
+      writer.WriteLine();
+
+      writer.WriteLine("while (__lang.Length > 0)");
+      writer.OpenBody();
+      writer.WriteLine("switch (__lang)");
+      writer.OpenBody();
+
+      for (var i = 0; i < merged.Count; i++)
+      {
+         var langLiteral = AuditCodeFormattingHelper.FormatLiteral(merged[i].Language);
+
+         writer.WriteLineInterpolated($"case {langLiteral}:");
+         writer.UpIndent();
+         writer.WriteLineInterpolated($"return {templateExprs[i]};");
+         writer.DownIndent();
+      }
+
+      writer.CloseBody();
+      writer.WriteLine();
+      writer.WriteLine("var __dash = __lang.LastIndexOf('-');");
+      writer.WriteLine("__lang = __dash > 0 ? __lang.Substring(0, __dash) : string.Empty;");
+      writer.CloseBody();
+      writer.WriteLine();
+      writer.WriteLineInterpolated($"return {fallbackExpr};");
+      writer.CloseBody();
+      writer.WriteLine();
    }
 
    private void WriteTryReadPayloadJson(ref CodeTextWriter writer, string safeSelfName)

@@ -14,6 +14,8 @@ namespace Beskar.Audit.Sinks.Buffering;
 /// </summary>
 public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDisposable
 {
+   private static readonly TimeSpan MaxCancelAfterDelay = TimeSpan.FromMilliseconds(int.MaxValue);
+
    private readonly AuditShardState[] _shards;
    private readonly IAuditFlushableSink[] _uniqueFlushableSinks;
    private readonly ShardedBufferedAuditSinkOptions _options;
@@ -63,41 +65,66 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
       _shards = new AuditShardState[count];
       var uniqueFlushables = new List<IAuditFlushableSink>();
 
-      for (var i = 0; i < count; i++)
-      {
-         var sink = shardSinkFactory(i)
-            ?? throw new InvalidOperationException($"Shard sink factory returned null for shard {i}.");
+      var createdShards = 0;
 
-         if (sink is IAuditFlushableSink flushable && !ContainsReference(uniqueFlushables, flushable))
+      try
+      {
+         for (var i = 0; i < count; i++)
          {
-            uniqueFlushables.Add(flushable);
+            var sink = shardSinkFactory(i)
+               ?? throw new InvalidOperationException($"Shard sink factory returned null for shard {i}.");
+
+            if (sink is IAuditFlushableSink flushable && !ContainsReference(uniqueFlushables, flushable))
+            {
+               uniqueFlushables.Add(flushable);
+            }
+
+            AuditShardState? shardRef = null;
+
+            var channel = Channel.CreateBounded<AuditRecord>(
+               new BoundedChannelOptions(capacity)
+               {
+                  SingleReader = true,
+                  SingleWriter = false,
+                  FullMode = fullMode
+               },
+               itemDropped: _ =>
+               {
+                  Interlocked.Increment(ref _droppedCount);
+
+                  if (shardRef is not null)
+                  {
+                     Interlocked.Increment(ref shardRef.ProcessedCount);
+                     SignalProgress(shardRef);
+                  }
+
+                  _options.OnDropped?.Invoke(1);
+               });
+
+            var shard = new AuditShardState(i, sink, channel, _options.AssignHashChainPerShard);
+            shardRef = shard;
+            _shards[i] = shard;
+            createdShards++;
+         }
+      }
+      catch
+      {
+         _shutdownCts.Cancel();
+         _shutdownCts.Dispose();
+
+         for (var i = 0; i < createdShards; i++)
+         {
+            _shards[i].Channel.Writer.TryComplete();
+            _shards[i].WakeCtsDisposed = true;
+            _shards[i].WakeCts.Dispose();
          }
 
-         AuditShardState? shardRef = null;
+         throw;
+      }
 
-         var channel = Channel.CreateBounded<AuditRecord>(
-            new BoundedChannelOptions(capacity)
-            {
-               SingleReader = true,
-               SingleWriter = false,
-               FullMode = fullMode
-            },
-            itemDropped: _ =>
-            {
-               Interlocked.Increment(ref _droppedCount);
-
-               if (shardRef is not null)
-               {
-                  Interlocked.Increment(ref shardRef.ProcessedCount);
-                  SignalProgress(shardRef);
-               }
-
-               _options.OnDropped?.Invoke(1);
-            });
-
-         var shard = new AuditShardState(i, sink, channel, _options.AssignHashChainPerShard);
-         shardRef = shard;
-         _shards[i] = shard;
+      for (var i = 0; i < count; i++)
+      {
+         var shard = _shards[i];
          shard.WorkerTask = Task.Run(() => ProcessShardLoopAsync(shard));
       }
 
@@ -150,7 +177,7 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
       }
       catch
       {
-         Interlocked.Decrement(ref shard.EnqueuedCount);
+         Interlocked.Increment(ref shard.ProcessedCount);
          SignalProgress(shard);
          throw;
       }
@@ -182,6 +209,11 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
                   break;
                }
 
+               if (target > shard.FlushRequestedTarget)
+               {
+                  shard.FlushRequestedTarget = target;
+               }
+
                waitTask = shard.ProgressSignal.Task;
 
                if (!shard.WakeCtsDisposed && !shard.WakeCts.IsCancellationRequested)
@@ -206,7 +238,7 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
       {
          var shard = _shards[i];
          shard.Channel.Writer.TryComplete();
-         CancelWake(shard);
+         MarkCompletingAndCancelWake(shard);
          tasks[i] = shard.WorkerTask;
       }
 
@@ -270,16 +302,14 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
                   break;
                }
 
-               var wakeToken = CaptureWakeToken(shard);
-
-               if (wakeToken.IsCancellationRequested)
+               if (!TryAcquireWakeToken(shard, out var wakeToken))
                {
-                  ResetWakeToken(shard);
                   break;
                }
 
                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token, wakeToken);
-               linkedCts.CancelAfter(remaining);
+               var waitDuration = remaining > MaxCancelAfterDelay ? MaxCancelAfterDelay : remaining;
+               linkedCts.CancelAfter(waitDuration);
 
                try
                {
@@ -290,7 +320,7 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
                }
                catch (OperationCanceledException) when (!_shutdownCts.IsCancellationRequested)
                {
-                  ResetWakeToken(shard);
+                  ResetWakeTokenIfIdle(shard);
                   break;
                }
             }
@@ -303,6 +333,7 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
       }
       catch (OperationCanceledException)
       {
+         // ignored
       }
 
       batch.Clear();
@@ -386,10 +417,9 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
 
    private async Task FlushShardBatchAsync(AuditShardState shard, List<AuditRecord> batch)
    {
-      var stagedHeads = StampBatchStaged(shard, batch);
-
       try
       {
+         var stagedHeads = StampBatchStaged(shard, batch);
          await shard.Sink.WriteBatchAsync(batch, CancellationToken.None).ConfigureAwait(false);
 
          if (stagedHeads is not null && shard.ChainHeads is not null)
@@ -434,18 +464,33 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
       return false;
    }
 
-   private static CancellationToken CaptureWakeToken(AuditShardState shard)
+   private static bool TryAcquireWakeToken(AuditShardState shard, out CancellationToken token)
    {
       using (shard.FlushGate.EnterScope())
       {
-         return shard.WakeCtsDisposed ? CancellationToken.None : shard.WakeCts.Token;
+         if (shard.Completing || Volatile.Read(ref shard.ProcessedCount) < shard.FlushRequestedTarget)
+         {
+            token = CancellationToken.None;
+            return false;
+         }
+
+         if (!shard.WakeCtsDisposed && shard.WakeCts.IsCancellationRequested)
+         {
+            shard.WakeCts.Dispose();
+            shard.WakeCts = new CancellationTokenSource();
+         }
+
+         token = shard.WakeCtsDisposed ? CancellationToken.None : shard.WakeCts.Token;
+         return true;
       }
    }
 
-   private static void CancelWake(AuditShardState shard)
+   private static void MarkCompletingAndCancelWake(AuditShardState shard)
    {
       using (shard.FlushGate.EnterScope())
       {
+         shard.Completing = true;
+
          if (!shard.WakeCtsDisposed && !shard.WakeCts.IsCancellationRequested)
          {
             shard.WakeCts.Cancel();
@@ -453,11 +498,14 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
       }
    }
 
-   private static void ResetWakeToken(AuditShardState shard)
+   private static void ResetWakeTokenIfIdle(AuditShardState shard)
    {
       using (shard.FlushGate.EnterScope())
       {
-         if (!shard.WakeCtsDisposed && shard.WakeCts.IsCancellationRequested)
+         if (!shard.Completing
+            && !shard.WakeCtsDisposed
+            && shard.WakeCts.IsCancellationRequested
+            && Volatile.Read(ref shard.ProcessedCount) >= shard.FlushRequestedTarget)
          {
             shard.WakeCts.Dispose();
             shard.WakeCts = new CancellationTokenSource();
@@ -471,6 +519,15 @@ public sealed class ShardedBufferedAuditSink : IAuditFlushableSink, IAsyncDispos
 
       using (shard.FlushGate.EnterScope())
       {
+         if (!shard.Completing
+            && !shard.WakeCtsDisposed
+            && shard.WakeCts.IsCancellationRequested
+            && Volatile.Read(ref shard.ProcessedCount) >= shard.FlushRequestedTarget)
+         {
+            shard.WakeCts.Dispose();
+            shard.WakeCts = new CancellationTokenSource();
+         }
+
          previous = shard.ProgressSignal;
          shard.ProgressSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
       }

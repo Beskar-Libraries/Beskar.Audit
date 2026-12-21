@@ -14,8 +14,6 @@ internal static class AuditSinkChainVerifier
       IAuditHasher? hasher,
       CancellationToken ct = default)
    {
-      var effectiveHasher = hasher ?? DefaultAuditHasher.Instance;
-
       var query = new AuditQuery
       {
          ScopeType = scope.ScopeType,
@@ -33,6 +31,15 @@ internal static class AuditSinkChainVerifier
             records.Add(record);
          }
       }
+
+      return VerifyRecords(records, hasher);
+   }
+
+   public static AuditChainVerificationResult VerifyRecords(
+      List<AuditRecord> records,
+      IAuditHasher? hasher)
+   {
+      var effectiveHasher = hasher ?? DefaultAuditHasher.Instance;
 
       records.Sort(CompareChainOrder);
 

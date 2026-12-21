@@ -21,6 +21,10 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
 
    private int _consecutiveFailures;
    private DateTimeOffset _circuitOpenUntilUtc = DateTimeOffset.MinValue;
+   private bool _halfOpenProbeInFlight;
+   private int _activeSpills;
+   private TaskCompletionSource? _spillsDrained;
+   private long _walSpillGeneration;
    private int _disposed;
 
    /// <summary>Gets whether the circuit breaker is currently open and bypassing the primary sink.</summary>
@@ -53,7 +57,7 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
       ArgumentNullException.ThrowIfNull(record);
       ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-      if (IsCircuitOpen)
+      if (!TryAcquirePrimaryExecution(out var isHalfOpenProbe))
       {
          await SpillOrThrowAsync([record], new InvalidOperationException("Audit sink circuit breaker is open."), ct).ConfigureAwait(false);
          return;
@@ -61,30 +65,43 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
 
       Exception? lastException = null;
       var attempts = Math.Max(1, _options.MaxRetries + 1);
+      var completedOutcome = false;
 
-      for (var attempt = 0; attempt < attempts; attempt++)
+      try
       {
-         try
+         for (var attempt = 0; attempt < attempts; attempt++)
          {
-            await _primary.WriteAsync(record, ct).ConfigureAwait(false);
-            RecordSuccess();
-            return;
-         }
-         catch (Exception ex) when (!ct.IsCancellationRequested)
-         {
-            lastException = ex;
-            _options.OnError?.Invoke(_options.SinkName, ex);
-
-            if (attempt < attempts - 1)
+            try
             {
-               _options.OnRetry?.Invoke(_options.SinkName, attempt + 1);
-               await DelayRetryAsync(attempt, ct).ConfigureAwait(false);
+               await _primary.WriteAsync(record, ct).ConfigureAwait(false);
+               RecordSuccess();
+               completedOutcome = true;
+               return;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+               lastException = ex;
+               _options.OnError?.Invoke(_options.SinkName, ex);
+
+               if (attempt < attempts - 1)
+               {
+                  _options.OnRetry?.Invoke(_options.SinkName, attempt + 1);
+                  await DelayRetryAsync(attempt, ct).ConfigureAwait(false);
+               }
             }
          }
-      }
 
-      RecordFailure();
-      await SpillOrThrowAsync([record], lastException!, ct).ConfigureAwait(false);
+         RecordFailure();
+         completedOutcome = true;
+         await SpillOrThrowAsync([record], lastException!, ct).ConfigureAwait(false);
+      }
+      finally
+      {
+         if (isHalfOpenProbe && !completedOutcome)
+         {
+            ReleaseHalfOpenProbe();
+         }
+      }
    }
 
    /// <inheritdoc />
@@ -98,7 +115,12 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
          return;
       }
 
-      if (IsCircuitOpen)
+      for (var i = 0; i < records.Count; i++)
+      {
+         ArgumentNullException.ThrowIfNull(records[i]);
+      }
+
+      if (!TryAcquirePrimaryExecution(out var isHalfOpenProbe))
       {
          await SpillOrThrowAsync(records, new InvalidOperationException("Audit sink circuit breaker is open."), ct).ConfigureAwait(false);
          return;
@@ -106,30 +128,43 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
 
       Exception? lastException = null;
       var attempts = Math.Max(1, _options.MaxRetries + 1);
+      var completedOutcome = false;
 
-      for (var attempt = 0; attempt < attempts; attempt++)
+      try
       {
-         try
+         for (var attempt = 0; attempt < attempts; attempt++)
          {
-            await _primary.WriteBatchAsync(records, ct).ConfigureAwait(false);
-            RecordSuccess();
-            return;
-         }
-         catch (Exception ex) when (!ct.IsCancellationRequested)
-         {
-            lastException = ex;
-            _options.OnError?.Invoke(_options.SinkName, ex);
-
-            if (attempt < attempts - 1)
+            try
             {
-               _options.OnRetry?.Invoke(_options.SinkName, attempt + 1);
-               await DelayRetryAsync(attempt, ct).ConfigureAwait(false);
+               await _primary.WriteBatchAsync(records, ct).ConfigureAwait(false);
+               RecordSuccess();
+               completedOutcome = true;
+               return;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+               lastException = ex;
+               _options.OnError?.Invoke(_options.SinkName, ex);
+
+               if (attempt < attempts - 1)
+               {
+                  _options.OnRetry?.Invoke(_options.SinkName, attempt + 1);
+                  await DelayRetryAsync(attempt, ct).ConfigureAwait(false);
+               }
             }
          }
-      }
 
-      RecordFailure();
-      await SpillOrThrowAsync(records, lastException!, ct).ConfigureAwait(false);
+         RecordFailure();
+         completedOutcome = true;
+         await SpillOrThrowAsync(records, lastException!, ct).ConfigureAwait(false);
+      }
+      finally
+      {
+         if (isHalfOpenProbe && !completedOutcome)
+         {
+            ReleaseHalfOpenProbe();
+         }
+      }
    }
 
    /// <inheritdoc />
@@ -171,6 +206,7 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
       {
          ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
+         var spillGenBefore = Volatile.Read(ref _walSpillGeneration);
          var sealedFiles = await _fallbackWal.RotateAndSnapshotClosedSegmentsAsync(ct).ConfigureAwait(false);
 
          if (sealedFiles.Count == 0)
@@ -183,7 +219,7 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
          for (var i = 0; i < sealedFiles.Count; i++)
          {
             var file = sealedFiles[i];
-            var records = await FileAuditSink.ReadFilesAsync([file], ct).ConfigureAwait(false);
+            var (records, corruptLineCount) = await FileAuditSink.ReadFilesWithStatusAsync([file], ct).ConfigureAwait(false);
 
             if (records.Count > 0)
             {
@@ -200,10 +236,21 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
                totalReplayed += records.Count;
             }
 
-            await _fallbackWal.DeleteFilesAsync([file], ct).ConfigureAwait(false);
+            if (corruptLineCount > 0)
+            {
+               _options.OnError?.Invoke(
+                  _options.SinkName,
+                  new InvalidDataException($"Quarantined WAL segment '{Path.GetFileName(file)}' containing {corruptLineCount} unparseable line(s)."));
+
+               await _fallbackWal.QuarantineFileAsync(file, ct).ConfigureAwait(false);
+            }
+            else
+            {
+               await _fallbackWal.DeleteFilesAsync([file], ct).ConfigureAwait(false);
+            }
          }
 
-         if (totalReplayed > 0)
+         if (totalReplayed > 0 && Volatile.Read(ref _walSpillGeneration) == spillGenBefore)
          {
             RecordSuccess();
          }
@@ -218,6 +265,7 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
          }
          catch (ObjectDisposedException)
          {
+            // ignored
          }
       }
    }
@@ -225,9 +273,25 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
    /// <inheritdoc />
    public async ValueTask DisposeAsync()
    {
-      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      Task? spillDrainTask = null;
+
+      using (_circuitGate.EnterScope())
       {
-         return;
+         if (Interlocked.Exchange(ref _disposed, 1) != 0)
+         {
+            return;
+         }
+
+         if (_activeSpills > 0)
+         {
+            _spillsDrained ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            spillDrainTask = _spillsDrained.Task;
+         }
+      }
+
+      if (spillDrainTask is not null)
+      {
+         await spillDrainTask.ConfigureAwait(false);
       }
 
       await _replayGate.WaitAsync().ConfigureAwait(false);
@@ -249,10 +313,23 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
    /// <inheritdoc />
    public void Dispose()
    {
-      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      Task? spillDrainTask = null;
+
+      using (_circuitGate.EnterScope())
       {
-         return;
+         if (Interlocked.Exchange(ref _disposed, 1) != 0)
+         {
+            return;
+         }
+
+         if (_activeSpills > 0)
+         {
+            _spillsDrained ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            spillDrainTask = _spillsDrained.Task;
+         }
       }
+
+      spillDrainTask?.GetAwaiter().GetResult();
 
       _replayGate.Wait();
 
@@ -267,12 +344,53 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
       }
    }
 
+   private bool TryAcquirePrimaryExecution(out bool isHalfOpenProbe)
+   {
+      using (_circuitGate.EnterScope())
+      {
+         var now = _options.TimeProvider.GetUtcNow();
+
+         if (now < _circuitOpenUntilUtc)
+         {
+            isHalfOpenProbe = false;
+            return false;
+         }
+
+         var threshold = Math.Max(1, _options.CircuitBreakerFailureThreshold);
+
+         if (_consecutiveFailures >= threshold)
+         {
+            if (_halfOpenProbeInFlight)
+            {
+               isHalfOpenProbe = false;
+               return false;
+            }
+
+            _halfOpenProbeInFlight = true;
+            isHalfOpenProbe = true;
+            return true;
+         }
+
+         isHalfOpenProbe = false;
+         return true;
+      }
+   }
+
+   private void ReleaseHalfOpenProbe()
+   {
+      using (_circuitGate.EnterScope())
+      {
+         _halfOpenProbeInFlight = false;
+      }
+   }
+
    private void RecordSuccess()
    {
       using (_circuitGate.EnterScope())
       {
          _consecutiveFailures = 0;
          _circuitOpenUntilUtc = DateTimeOffset.MinValue;
+         _halfOpenProbeInFlight = false;
       }
    }
 
@@ -280,6 +398,7 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
    {
       using (_circuitGate.EnterScope())
       {
+         _halfOpenProbeInFlight = false;
          _consecutiveFailures++;
 
          if (_consecutiveFailures >= Math.Max(1, _options.CircuitBreakerFailureThreshold))
@@ -308,9 +427,36 @@ public sealed class ResilientAuditSink : IAuditFlushableSink, IAsyncDisposable, 
    {
       if (_fallbackWal is not null)
       {
-         await _fallbackWal.WriteBatchAsync(records, ct).ConfigureAwait(false);
-         _options.OnFallbackSpill?.Invoke(cause);
-         return;
+         using (_circuitGate.EnterScope())
+         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            _activeSpills++;
+         }
+
+         try
+         {
+            Interlocked.Increment(ref _walSpillGeneration);
+            await _fallbackWal.WriteBatchAsync(records, ct).ConfigureAwait(false);
+            _options.OnFallbackSpill?.Invoke(cause);
+            return;
+         }
+         finally
+         {
+            TaskCompletionSource? signal = null;
+
+            using (_circuitGate.EnterScope())
+            {
+               _activeSpills--;
+
+               if (_activeSpills == 0 && _spillsDrained is not null)
+               {
+                  signal = _spillsDrained;
+                  _spillsDrained = null;
+               }
+            }
+
+            signal?.TrySetResult();
+         }
       }
 
       throw cause;

@@ -12,7 +12,8 @@ internal sealed record AuditTypeKindSpec(
    string? ElementTypeFqn,
    SequenceArray<AuditPropertySpec> NestedProperties,
    bool NestedHasPositionalConstructor,
-   SequenceArray<string> NestedConstructorParameterNames)
+   SequenceArray<string> NestedConstructorParameterNames,
+   bool NestedCanConstruct = true)
 {
    public static AuditTypeKindSpec Simple(
       AuditPropertyTypeKind kind,
@@ -30,5 +31,6 @@ internal sealed record AuditTypeKindSpec(
          ElementTypeFqn: null,
          NestedProperties: [],
          NestedHasPositionalConstructor: false,
-         NestedConstructorParameterNames: []);
+         NestedConstructorParameterNames: [],
+         NestedCanConstruct: true);
 }

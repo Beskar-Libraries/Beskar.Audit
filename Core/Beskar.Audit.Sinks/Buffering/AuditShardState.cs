@@ -31,5 +31,9 @@ internal sealed class AuditShardState(
 
    public long ProcessedCount;
 
+   public long FlushRequestedTarget;
+
+   public bool Completing;
+
    public Task WorkerTask { get; set; } = Task.CompletedTask;
 }

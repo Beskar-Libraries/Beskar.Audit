@@ -63,7 +63,10 @@ internal static class AuditCodeFormattingHelper
          .Replace("<", "&lt;")
          .Replace(">", "&gt;")
          .Replace("\r", " ")
-         .Replace("\n", " ");
+         .Replace("\n", " ")
+         .Replace("\u0085", " ")
+         .Replace("\u2028", " ")
+         .Replace("\u2029", " ");
 
    public static string NormalizeLanguageTag(string? raw)
    {
@@ -206,10 +209,76 @@ internal static class AuditCodeFormattingHelper
       return result;
    }
 
+   public static List<AuditPropertySpec> GetNonStringProtectedTemplateProperties(
+      AuditEventSpec spec,
+      List<(string Language, string Template)> mergedTemplates)
+   {
+      var result = new List<AuditPropertySpec>();
+
+      if (mergedTemplates.Count == 0)
+      {
+         return result;
+      }
+
+      var props = spec.Properties.Array;
+      var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+      for (var t = 0; t < mergedTemplates.Count; t++)
+      {
+         var template = mergedTemplates[t].Template;
+         var index = 0;
+
+         while (index < template.Length)
+         {
+            if (template[index] == '{')
+            {
+               if (index + 1 < template.Length && template[index + 1] == '{')
+               {
+                  index += 2;
+                  continue;
+               }
+
+               var end = FindPlaceholderEnd(template, index + 1);
+
+               if (end > index + 1)
+               {
+                  referenced.Add(template.Substring(index + 1, end - index - 1));
+                  index = end + 1;
+                  continue;
+               }
+            }
+            else if (template[index] == '}' && index + 1 < template.Length && template[index + 1] == '}')
+            {
+               index += 2;
+               continue;
+            }
+
+            index++;
+         }
+      }
+
+      for (var i = 0; i < props.Length; i++)
+      {
+         var p = props[i];
+
+         if (!p.IsIgnored
+            && (p.IsRedacted || p.IsHashed || p.IsPersonalData)
+            && p.TypeKind.Kind != AuditPropertyTypeKind.String
+            && referenced.Contains(p.Name))
+         {
+            result.Add(p);
+         }
+      }
+
+      return result;
+   }
+
    public static string BuildTemplateExpression(
       string template,
       SequenceArray<AuditPropertySpec> properties,
-      bool localizedMode)
+      bool localizedMode,
+      string instancePrefix = "this.",
+      Dictionary<string, string>? persistedOverrideExpressions = null)
    {
       var parts = new List<string>();
       var props = properties.Array;
@@ -240,7 +309,15 @@ internal static class AuditCodeFormattingHelper
 
                if (property is not null)
                {
-                  parts.Add(BuildPlaceholderValueExpression(property, localizedMode));
+                  if (persistedOverrideExpressions is not null
+                     && persistedOverrideExpressions.TryGetValue(property.Name, out var overrideExpr))
+                  {
+                     parts.Add(overrideExpr);
+                  }
+                  else
+                  {
+                     parts.Add(BuildPlaceholderValueExpression(property, localizedMode, instancePrefix));
+                  }
                }
                else
                {
@@ -492,9 +569,12 @@ internal static class AuditCodeFormattingHelper
       return null;
    }
 
-   private static string BuildPlaceholderValueExpression(AuditPropertySpec property, bool localizedMode)
+   private static string BuildPlaceholderValueExpression(
+      AuditPropertySpec property,
+      bool localizedMode,
+      string instancePrefix)
    {
-      var stringExpr = EmitToInvariantString("this." + EscapeIdentifier(property.Name), property.TypeKind);
+      var stringExpr = EmitToInvariantString(instancePrefix + EscapeIdentifier(property.Name), property.TypeKind);
 
       if (property.IsPersonalData)
       {
@@ -508,18 +588,34 @@ internal static class AuditCodeFormattingHelper
          var modeCast = $"(global::Beskar.Audit.Contracts.Enums.AuditRedactionMode){property.RedactMode.ToString(CultureInfo.InvariantCulture)}";
          var redactedExpr = $"(redactor.Redact({stringExpr}, {modeCast}, {FormatLiteral(property.RedactMask)}) ?? string.Empty)";
 
-         return localizedMode
-            ? $"(isPersistedRead ? ({stringExpr} ?? string.Empty) : {redactedExpr})"
-            : redactedExpr;
+         if (!localizedMode)
+         {
+            return redactedExpr;
+         }
+
+         var persistedExpr = property.TypeKind.Kind == AuditPropertyTypeKind.String
+            ? $"({stringExpr} ?? string.Empty)"
+            : property.RedactMode == 4
+               ? "string.Empty"
+               : FormatLiteral(property.RedactMask);
+
+         return $"(isPersistedRead ? {persistedExpr} : {redactedExpr})";
       }
 
       if (property.IsHashed)
       {
          var hashedExpr = $"(redactor.Hash({stringExpr}) ?? string.Empty)";
 
-         return localizedMode
-            ? $"(isPersistedRead ? ({stringExpr} ?? string.Empty) : {hashedExpr})"
-            : hashedExpr;
+         if (!localizedMode)
+         {
+            return hashedExpr;
+         }
+
+         var persistedExpr = property.TypeKind.Kind == AuditPropertyTypeKind.String
+            ? $"({stringExpr} ?? string.Empty)"
+            : "\"[HASHED]\"";
+
+         return $"(isPersistedRead ? {persistedExpr} : {hashedExpr})";
       }
 
       return $"({stringExpr} ?? string.Empty)";
