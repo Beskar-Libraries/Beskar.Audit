@@ -32,7 +32,7 @@
 ![Code Poetry](https://img.shields.io/badge/code-is_poetry-orange)
 ![Issues](https://img.shields.io/github/issues/Beskar-Libraries/Beskar.Audit)
 ![Repo Size](https://img.shields.io/github/repo-size/Beskar-Libraries/Beskar.Audit.svg)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://raw.githubusercontent.com/Beskar-Libraries/Beskar.Audit/master/LICENSE.md)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/Beskar-Libraries/Beskar.Audit/blob/master/LICENSE.md)
 
 ## About
 
@@ -375,6 +375,6 @@ It pairs compile-time Roslyn source generation with span-first `Beskar.Memory` p
 
 ## License
 
-Beskar.Audit is free and open-source software licensed under the [MIT License](https://github.com/Beskar-Libraries/Beskar.Audit/blob/master/LICENSE.md).
+Beskar.Audit is free, source-available software licensed under the [MIT + No Capture License (MITNC-1.1)](https://github.com/Beskar-Libraries/Beskar.Audit/blob/master/LICENSE.md).
 
-Disclaimer: Beskar.Audit is an independent, free, open-source software project and is not affiliated with, endorsed by, or sponsored by The Walt Disney Company or Lucasfilm Ltd.
+Disclaimer: Beskar.Audit is an independent, free, source-available software project and is not affiliated with, endorsed by, or sponsored by The Walt Disney Company or Lucasfilm Ltd.
